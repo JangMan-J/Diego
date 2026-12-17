@@ -153,7 +153,14 @@ impl FunctionIndex {
             IndexMode::Go => pclntab::load_go_pclntab(img)?,
             IndexMode::EhFrame => ehframe::load_ehframe_index(img)?,
             IndexMode::Auto => match pclntab::load_go_pclntab(img) {
-                Ok(idx) => idx,
+                Ok(mut go_idx) => {
+                    if img.section(".eh_frame").is_some() || img.section("__eh_frame").is_some() {
+                        if let Ok(eh_idx) = ehframe::load_ehframe_index(img) {
+                            merge_hybrid_ehframe(&mut go_idx, eh_idx);
+                        }
+                    }
+                    go_idx
+                }
                 Err(go_err) => ehframe::load_ehframe_index(img).map_err(|eh_err| {
                     anyhow::anyhow!("auto index failed: Go pclntab ({go_err}); .eh_frame ({eh_err})")
                 })?,
@@ -237,6 +244,68 @@ impl FunctionIndex {
             out.truncate(limit);
         }
         Ok(out)
+    }
+}
+
+fn merge_hybrid_ehframe(go_idx: &mut FunctionIndex, eh_idx: FunctionIndex) {
+    go_idx.functions.sort_unstable_by_key(|f| f.start_va);
+    for i in 0..go_idx.functions.len().saturating_sub(1) {
+        let next_start = go_idx.functions[i + 1].start_va;
+        if go_idx.functions[i].end_va > next_start {
+            go_idx.functions[i].end_va = next_start.max(go_idx.functions[i].start_va + 1);
+        }
+    }
+
+    let go_spans: Vec<(u64, u64)> = go_idx
+        .functions
+        .iter()
+        .map(|f| (f.start_va, f.end_va))
+        .collect();
+
+    let mut added: Vec<FunctionEntry> = Vec::new();
+    for mut ef in eh_idx.functions {
+        let pos = go_spans.partition_point(|&(gs, _)| gs <= ef.start_va);
+        if pos > 0 && ef.start_va < go_spans[pos - 1].1 {
+            continue;
+        }
+        if pos < go_spans.len() && ef.end_va > go_spans[pos].0 {
+            ef.end_va = go_spans[pos].0;
+        }
+        if ef.end_va > ef.start_va {
+            added.push(ef);
+        }
+    }
+
+    if !added.is_empty() {
+        go_idx.functions.extend(added);
+        go_idx.functions.sort_unstable_by_key(|f| f.start_va);
+        if let Some(first) = go_idx.functions.first() {
+            go_idx.text_start = go_idx.text_start.min(first.start_va);
+        }
+        if let Some(last) = go_idx.functions.last() {
+            go_idx.text_end = go_idx.text_end.max(last.end_va);
+        }
+    }
+
+    if !eh_idx.vtables.is_empty() {
+        let mut vt_list = eh_idx.vtables;
+        for vt in &mut vt_list {
+            for slot in &mut vt.slots {
+                if slot.target_name.starts_with("fn_0x") {
+                    if let Some(f) = go_idx.function_at(slot.target_va) {
+                        if f.start_va == slot.target_va {
+                            slot.target_name = f.name.clone();
+                        }
+                    }
+                }
+            }
+        }
+        go_idx.vtables.extend(vt_list);
+    }
+
+    if !eh_idx.recovered_files.is_empty() {
+        go_idx.file_count += eh_idx.recovered_files.len();
+        go_idx.recovered_files.extend(eh_idx.recovered_files);
     }
 }
 

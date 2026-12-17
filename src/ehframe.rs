@@ -4,7 +4,7 @@ use crate::names::{
     MULTI_REFERRER, collect_data_names, finalize_vtables, note_referrer, propagate_names,
     sanitize_ident,
 };
-use crate::{FunctionEntry, FunctionIndex, IndexKind, NameOrigin};
+use crate::{CallingAbi, FunctionEntry, FunctionIndex, IndexKind, NameOrigin};
 use anyhow::{Result, bail};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -121,6 +121,7 @@ pub fn load_ehframe_index(img: &BinaryImage) -> Result<FunctionIndex> {
 
     let text_start = dedup.first().map(|&(s, _)| s).unwrap_or(0);
     let text_end = dedup.iter().map(|&(_, e)| e).max().unwrap_or(0);
+    let default_abi = CallingAbi::platform_default(img.format, img.arch);
 
     let (mut functions, thunk_targets): (Vec<FunctionEntry>, Vec<u32>) = dedup
         .par_iter()
@@ -143,7 +144,8 @@ pub fn load_ehframe_index(img: &BinaryImage) -> Result<FunctionIndex> {
 
             let data_hint = data_names.hints.get(&start_va);
 
-            let (name, origin) = if let Some(sym) = img.symbols.get(&start_va) {
+            let raw_sym = img.symbols.get(&start_va).map(String::as_str);
+            let (name, origin) = if let Some(sym) = raw_sym {
                 (demangle_symbol(sym), NameOrigin::Symbol)
             } else if let Some(hint) = anchor.as_ref().and_then(|a| a.symbol_hint.as_deref()) {
                 let clean = sanitize_ident(hint);
@@ -169,6 +171,8 @@ pub fn load_ehframe_index(img: &BinaryImage) -> Result<FunctionIndex> {
                 (format!("fn_0x{start_va:x}"), NameOrigin::None)
             };
 
+            let no_return = is_native_noreturn(&name, raw_sym);
+
             (
                 FunctionEntry {
                     start_va,
@@ -176,8 +180,8 @@ pub fn load_ehframe_index(img: &BinaryImage) -> Result<FunctionIndex> {
                     name,
                     source,
                     origin,
-                    abi: crate::CallingAbi::default(),
-                    no_return: false,
+                    abi: default_abi,
+                    no_return,
                 },
                 thunk_target,
             )
@@ -682,6 +686,49 @@ fn is_rust_ident(s: &str) -> bool {
     !s.is_empty()
         && (s.bytes().next().unwrap().is_ascii_alphabetic() || s.starts_with('_'))
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+pub(crate) fn is_native_noreturn(name: &str, raw_sym: Option<&str>) -> bool {
+    for cand in [Some(name), raw_sym].into_iter().flatten() {
+        let trimmed = cand.trim_start_matches('_');
+        if matches!(
+            trimmed,
+            "abort"
+                | "exit"
+                | "Exit"
+                | "quick_exit"
+                | "assert_fail"
+                | "assert_rtn"
+                | "stack_chk_fail"
+                | "fortify_fail"
+                | "cxa_throw"
+                | "cxa_rethrow"
+                | "cxa_bad_cast"
+                | "cxa_bad_typeid"
+                | "cxa_pure_virtual"
+                | "cxa_deleted_virtual"
+                | "rust_begin_unwind"
+                | "std::terminate"
+                | "std::process::abort"
+                | "std::process::exit"
+                | "core::panicking::panic"
+                | "core::panicking::panic_fmt"
+                | "core::panicking::panic_explicit"
+                | "core::panicking::panic_nounwind"
+                | "core::panicking::panic_bounds_check"
+                | "core::panicking::unreachable_display"
+        ) {
+            return true;
+        }
+        if cand.starts_with("std::__throw_")
+            || cand.starts_with("core::panicking::panic_")
+            || cand.starts_with("core::slice::index::slice_")
+                && cand.ends_with("_fail")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[inline]

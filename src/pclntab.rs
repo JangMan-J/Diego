@@ -1,5 +1,5 @@
 use crate::image::{BinaryImage, read_cstr, read_le_i32, read_le_u32, read_le_u64};
-use crate::{FunctionEntry, FunctionIndex, IndexKind};
+use crate::{CallingAbi, FunctionEntry, FunctionIndex, IndexKind};
 use anyhow::{Result, bail};
 use rayon::prelude::*;
 
@@ -71,7 +71,7 @@ pub fn load_go_pclntab(img: &BinaryImage) -> Result<FunctionIndex> {
                     name: format!("go_func_{start_va:x}"),
                     source: String::new(),
                     origin: crate::NameOrigin::None,
-                    abi: crate::CallingAbi::default(),
+                    abi: CallingAbi::GoAbiInternal,
                     no_return: false,
                 };
             }
@@ -84,6 +84,8 @@ pub fn load_go_pclntab(img: &BinaryImage) -> Result<FunctionIndex> {
             } else {
                 0
             };
+            let flag_off = if has_start_line { foff + 41 } else { foff + 37 };
+            let func_flag = pcln.get(flag_off).copied().unwrap_or(0);
 
             let (name, origin) = if name_off >= 0 && (name_off as usize) < funcnames.len() {
                 (read_cstr(funcnames, name_off as usize), crate::NameOrigin::Symbol)
@@ -115,14 +117,17 @@ pub fn load_go_pclntab(img: &BinaryImage) -> Result<FunctionIndex> {
                 }
             }
 
+            let abi = classify_go_abi(&name, func_flag);
+            let no_return = is_go_noreturn(&name);
+
             FunctionEntry {
                 start_va,
                 end_va,
                 name,
                 source,
                 origin,
-                abi: crate::CallingAbi::default(),
-                no_return: false,
+                abi,
+                no_return,
             }
         })
         .collect();
@@ -146,6 +151,70 @@ pub fn load_go_pclntab(img: &BinaryImage) -> Result<FunctionIndex> {
         recovered_files: Vec::new(),
         functions,
     })
+}
+
+pub(crate) fn classify_go_abi(name: &str, func_flag: u8) -> CallingAbi {
+    // `abi.FuncFlagASM` (`1 << 2`) marks Go assembly routines in `runtime._func.flag`
+    if (func_flag & 0x04) != 0
+        || name.ends_with(".abi0")
+        || matches!(
+            name,
+            "runtime.duffzero"
+                | "runtime.duffcopy"
+                | "runtime.morestack"
+                | "runtime.morestack_noctxt"
+                | "runtime.rt0_go"
+                | "runtime.asmcgocall"
+                | "runtime.cgocallback"
+        )
+    {
+        CallingAbi::GoAbi0
+    } else {
+        CallingAbi::GoAbiInternal
+    }
+}
+
+pub(crate) fn is_go_noreturn(name: &str) -> bool {
+    let base = name.strip_suffix(".abi0").unwrap_or(name);
+    if matches!(
+        base,
+        "runtime.gopanic"
+            | "runtime.fatal"
+            | "runtime.fatalthrow"
+            | "runtime.fatalpanic"
+            | "runtime.throw"
+            | "runtime.abort"
+            | "runtime.exit"
+            | "runtime.exitThread"
+            | "runtime.dieFromSignal"
+            | "runtime.systemstack_switch"
+            | "runtime.mstart"
+            | "runtime.mstart0"
+            | "runtime.goexit"
+            | "runtime.goexit0"
+            | "runtime.goexit1"
+            | "os.Exit"
+            | "syscall.Exit"
+            | "log.Fatal"
+            | "log.Fatalf"
+            | "log.Fatalln"
+            | "log.Panic"
+            | "log.Panicf"
+            | "log.Panicln"
+    ) {
+        return true;
+    }
+    if base.starts_with("runtime.goPanic") {
+        return true;
+    }
+    if base.starts_with("runtime.panic")
+        && !base.starts_with("runtime.panicking")
+        && !base.starts_with("runtime.panicdefer")
+        && !base.starts_with("runtime.paniclk")
+    {
+        return true;
+    }
+    false
 }
 
 pub(crate) fn decode_uvarint(buf: &[u8], mut pos: usize) -> Option<(u64, usize)> {
