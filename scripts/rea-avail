@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# rea-avail — show the REA/Ghidra resource budget, active jobs (dead PIDs pruned),
+# and live host headroom. Read-only advisory; sequencing is enforced by rea-run's flock.
+set -u
+SD="${REA_ACTIVITY_DIR:-$HOME/.cache/rea-activity}"
+mkdir -p "$SD/jobs"
+LOCK="$SD/budget.lock"
+BUDGET="${REA_BUDGET_GB:-96}"
+MAXW="${REA_MAX_WORKERS:-32}"
+
+exec 9>"$LOCK"
+flock 9
+for f in "$SD"/jobs/*.json; do
+  [ -e "$f" ] || continue
+  p="${f##*/}"
+  p="${p%.json}"
+  kill -0 "$p" 2>/dev/null || rm -f "$f"
+done
+alloc=$(cat "$SD"/jobs/*.json 2>/dev/null | jq -s 'map(.heap_gb)|add // 0')
+curw=$(cat "$SD"/jobs/*.json 2>/dev/null | jq -s 'map(.workers)|add // 0')
+n=$(cat "$SD"/jobs/*.json 2>/dev/null | jq -s 'length')
+flock -u 9
+
+echo "REA budget: ${BUDGET} GB heap, ${MAXW} workers (dir $SD)"
+echo "active jobs: ${n}, allocated ${alloc} GB / ${curw} workers"
+cat "$SD"/jobs/*.json 2>/dev/null | jq -s 'sort_by(.ts)[] | {seat,pid:(.pid // "?"),heap_gb,workers,cmd}' 2>/dev/null
+echo "free heap budget: $((BUDGET - alloc)) GB, $((MAXW - curw)) workers"
+echo "host: $(free -g | awk '/Mem:/{print $7}') GB RAM available, $(nproc) cores"
+echo "recent ledger:"
+tail -5 "$SD/ledger.jsonl" 2>/dev/null

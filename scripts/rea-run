@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# rea-run — flock-sequenced REA/Ghidra launcher. Claims heap+worker budget atomically,
+# waits if full, runs the command, and releases on exit (kernel flock + EXIT trap;
+# dead jobs pruned by PID liveness).
+#
+# usage: rea-run <seat> <heap_gb> <workers> -- <cmd...>
+# env:   REA_ACTIVITY_DIR (default ~/.cache/rea-activity)
+#        REA_BUDGET_GB (default 96)  REA_MAX_WORKERS (default 32)
+#        REA_WAIT_TIMEOUT (default 3600 s)
+set -u
+SD="${REA_ACTIVITY_DIR:-$HOME/.cache/rea-activity}"
+mkdir -p "$SD/jobs"
+LOCK="$SD/budget.lock"
+LEDGER="$SD/ledger.jsonl"
+BUDGET="${REA_BUDGET_GB:-96}"
+MAXW="${REA_MAX_WORKERS:-32}"
+WAIT="${REA_WAIT_TIMEOUT:-3600}"
+
+usage() {
+  echo "usage: rea-run <seat> <heap_gb> <workers> -- <cmd...>" >&2
+  exit 2
+}
+
+[ $# -ge 4 ] || usage
+SEAT="$1"
+HEAP="$2"
+WORKERS="$3"
+shift 3
+[ "${1:-}" = "--" ] || usage
+shift
+[ $# -ge 1 ] || usage
+case "$HEAP" in ''|*[!0-9]*) usage ;; esac
+case "$WORKERS" in ''|*[!0-9]*) usage ;; esac
+
+RC=0
+log() { printf '%s\n' "$1" >> "$LEDGER"; }
+sum() { cat "$SD"/jobs/*.json 2>/dev/null | jq -s "map(.$1)|add // 0"; }
+prune() {
+  local f p
+  for f in "$SD"/jobs/*.json; do
+    [ -e "$f" ] || continue
+    p="${f##*/}"
+    p="${p%.json}"
+    kill -0 "$p" 2>/dev/null || rm -f "$f"
+  done
+}
+release() {
+  [ -n "${CMDPID:-}" ] && kill -TERM -- "-$CMDPID" 2>/dev/null
+  exec 9>"$LOCK"
+  flock 9
+  rm -f "$SD/jobs/$$.json"
+  flock -u 9
+  log "$(jq -cn --arg seat "$SEAT" --argjson pid "$$" --argjson ts "$(date +%s)" --argjson rc "$RC" '{ts:$ts,event:"end",seat:$seat,pid:$pid,rc:$rc}')"
+}
+
+trap release EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+exec 9>"$LOCK"
+deadline=$(( $(date +%s) + WAIT ))
+while :; do
+  flock 9
+  prune
+  alloc=$(sum heap_gb)
+  curw=$(sum workers)
+  if [ "$((alloc + HEAP))" -le "$BUDGET" ] && [ "$((curw + WORKERS))" -le "$MAXW" ]; then
+    jq -cn \
+      --arg seat "$SEAT" \
+      --arg cmd "$*" \
+      --argjson pid "$$" \
+      --argjson heap "$HEAP" \
+      --argjson workers "$WORKERS" \
+      --argjson ts "$(date +%s)" \
+      '{seat:$seat,pid:$pid,heap_gb:$heap,workers:$workers,ts:$ts,cmd:$cmd}' > "$SD/jobs/$$.json"
+    flock -u 9
+    break
+  fi
+  flock -u 9
+  if [ "$(date +%s)" -ge "$deadline" ]; then
+    echo "rea-run: timeout waiting for budget (heap ${alloc}/${BUDGET} GB, workers ${curw}/${MAXW})" >&2
+    RC=1
+    exit 1
+  fi
+  sleep 5
+done
+
+log "$(jq -cn --arg seat "$SEAT" --arg cmd "$*" --argjson pid "$$" --argjson heap "$HEAP" --argjson workers "$WORKERS" --argjson ts "$(date +%s)" '{ts:$ts,event:"start",seat:$seat,pid:$pid,heap_gb:$heap,workers:$workers,cmd:$cmd}')"
+export GHIDRA_HEADLESS_MAXMEM="${HEAP}g"
+echo "rea-run[$SEAT]: claimed ${HEAP}GB/${WORKERS}w (pid $$); running: $*" >&2
+setsid "$@" &
+CMDPID=$!
+wait "$CMDPID"
+RC=$?
+exit "$RC"
