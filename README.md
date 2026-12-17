@@ -2,7 +2,7 @@
 
 # GoneIn60ms
 
-**`diego` — find, trace, diff, and decompile individual functions in stripped Go and native binaries in seconds.**
+**`diego` — find, trace, diff, and decompile individual functions in stripped native binaries in seconds.**
 
 [What it does](#what-it-does) · [Get started](#get-started) · [Commands](#commands) · [How it works](#how-it-works)
 
@@ -10,7 +10,7 @@
 
 `diego` answers practical reverse-engineering questions on 64-bit ELF, Mach-O, and PE binaries—what functions exist, who calls what, what structs and strings a package uses, what changed between two releases, and what a specific routine looks like as C pseudocode—without waiting half an hour for Ghidra to auto-analyze the entire executable. Target files are memory-mapped read-only and left untouched on disk.
 
-Built for unencrypted 64-bit `x86_64` and `arm64` binaries that still carry Go runtime metadata or DWARF `.eh_frame` unwind tables. It does not unpack `UPX` archives, deobfuscate `garble`-scrubbed symbol tables, analyze 32-bit targets, or attach to running processes.
+Built for unencrypted 64-bit `x86_64` and `arm64` binaries that still carry runtime metadata or DWARF `.eh_frame` unwind tables. It does not unpack `UPX` archives, deobfuscate `garble`-scrubbed symbol tables, analyze 32-bit targets, or attach to running processes.
 
 ## What it does
 
