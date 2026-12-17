@@ -1,6 +1,6 @@
 use diego::{
-    Arch, BinaryFormat, BinaryImage, CallGraph, FunctionIndex, IndexKind, IndexMode,
-    diff_binaries, extract_rtti, extract_strings,
+    Arch, BinaryFormat, BinaryImage, CallGraph, FunctionIndex, IndexKind, IndexMode, XrefQuery,
+    detect_dispatch, diff_binaries, extract_rtti, extract_strings, find_xrefs,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ struct GoFixtures {
     macho_arm64: PathBuf,
     pe_x64: PathBuf,
     rust_stripped: PathBuf,
+    rust_unstripped: PathBuf,
     rust_hermetic_large: PathBuf,
 }
 
@@ -163,9 +164,52 @@ func main() {
 
         let rust_src = dir.join("sample_rust.rs");
         let rust_stripped = dir.join("sample_rust_stripped");
+        let rust_unstripped = dir.join("sample_rust_unstripped");
         fs::write(
             &rust_src,
             r#"
+#[inline(never)]
+fn handle_alpha(x: usize) -> usize {
+    x.wrapping_add(101)
+}
+
+#[inline(never)]
+fn handle_beta(x: usize) -> usize {
+    x.wrapping_mul(17).wrapping_add(202)
+}
+
+#[inline(never)]
+fn handle_gamma(x: usize) -> usize {
+    x.wrapping_sub(303)
+}
+
+#[inline(never)]
+fn handle_delta(x: usize) -> usize {
+    (x ^ 0x55aa).wrapping_add(404)
+}
+
+#[used]
+static DISPATCH_TABLE: &[(&str, fn(usize) -> usize)] = &[
+    ("cmd/alpha", handle_alpha),
+    ("cmd/beta", handle_beta),
+    ("cmd/gamma", handle_gamma),
+    ("cmd/delta", handle_delta),
+];
+
+#[inline(never)]
+fn direct_route_check(tag: &str, x: usize) -> usize {
+    let route_key: &'static str = std::hint::black_box("route/handshake_token_771");
+    if std::hint::black_box(tag) == route_key {
+        return x.wrapping_add(999);
+    }
+    for &(name, handler) in std::hint::black_box(DISPATCH_TABLE) {
+        if name == tag {
+            return handler(x);
+        }
+    }
+    x
+}
+
 #[inline(never)]
 fn inner_worker(x: usize) -> usize {
     if x == 0xdead_beef {
@@ -180,8 +224,10 @@ fn outer_driver(n: usize) -> usize {
 }
 
 fn main() {
+    let arg0 = std::env::args().next().unwrap_or_default();
     let n = std::env::args().len();
-    std::process::exit((outer_driver(n) & 0x7f) as i32);
+    let r = outer_driver(n) ^ direct_route_check(&arg0, n);
+    std::process::exit((r & 0x7f) as i32);
 }
 "#,
         )
@@ -200,8 +246,22 @@ fn main() {
                 rust_stripped.to_str().unwrap(),
             ])
             .status()
-            .expect("invoke rustc");
-        assert!(st.success(), "rustc build failed");
+            .expect("invoke rustc stripped");
+        assert!(st.success(), "rustc stripped build failed");
+
+        let st_unstripped = Command::new("rustc")
+            .args([
+                "-C",
+                "opt-level=1",
+                "-C",
+                "force-unwind-tables=yes",
+                rust_src.to_str().unwrap(),
+                "-o",
+                rust_unstripped.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke rustc unstripped");
+        assert!(st_unstripped.success(), "rustc unstripped build failed");
 
         let pad_bin = dir.join("pad34m.bin");
         fs::write(&pad_bin, vec![0x5au8; 34 * 1024 * 1024]).expect("write 34 MiB pad");
@@ -268,6 +328,7 @@ fn main() {
             macho_arm64,
             pe_x64,
             rust_stripped,
+            rust_unstripped,
             rust_hermetic_large,
         }
     })
@@ -527,4 +588,99 @@ fn hermetic_rust_toolchain_and_large_rodata_recovery() {
             idx.toolchain
         );
     }
+}
+
+#[test]
+fn string_xref_and_function_at_recovery() {
+    let fx = fixtures();
+
+    // 1. Go inline string literal -> function xref + function_at lookup
+    let go_img = BinaryImage::open(&fx.elf_v1, None).unwrap();
+    let go_idx = FunctionIndex::load(&go_img, IndexMode::Go).unwrap();
+    let go_hits = find_xrefs(&go_img, &go_idx, &XrefQuery::literal("ENDPOINT_TAG_V1_8831"))
+        .expect("go find_xrefs");
+    assert!(
+        go_hits.iter().any(|h| h.func_name == "main.TargetRoutine"),
+        "expected xref from ENDPOINT_TAG_V1_8831 to main.TargetRoutine, got {:?}",
+        go_hits
+    );
+    let hit = go_hits
+        .iter()
+        .find(|h| h.func_name == "main.TargetRoutine")
+        .unwrap();
+    let resolved = go_idx
+        .function_at(hit.site_va)
+        .expect("function_at on xref site_va");
+    assert_eq!(resolved.name, "main.TargetRoutine");
+
+    // 2. Stripped Rust direct string xref + indirect table string xref + function_at
+    let rs_img = BinaryImage::open(&fx.rust_stripped, None).unwrap();
+    let rs_idx = FunctionIndex::load(&rs_img, IndexMode::EhFrame).unwrap();
+
+    let direct_hits = find_xrefs(
+        &rs_img,
+        &rs_idx,
+        &XrefQuery::literal("route/handshake_token_771"),
+    )
+    .expect("rust direct find_xrefs");
+    assert!(
+        !direct_hits.is_empty(),
+        "expected direct string xref to stripped Rust function for route/handshake_token_771"
+    );
+    let containing = rs_idx
+        .function_at(direct_hits[0].site_va)
+        .expect("function_at on stripped Rust xref site_va");
+    assert_eq!(containing.start_va, direct_hits[0].func_start_va);
+
+    let indirect_hits = find_xrefs(&rs_img, &rs_idx, &XrefQuery::literal("cmd/beta"))
+        .expect("rust indirect find_xrefs");
+    assert!(
+        !indirect_hits.is_empty(),
+        "expected indirect data-table string xref for cmd/beta"
+    );
+}
+
+#[test]
+fn rust_symbol_demangling_recovery() {
+    let fx = fixtures();
+    let img = BinaryImage::open(&fx.rust_unstripped, None).unwrap();
+    let idx = FunctionIndex::load(&img, IndexMode::EhFrame).unwrap();
+
+    assert!(
+        idx.functions
+            .iter()
+            .any(|f| f.name.contains("sample_rust::direct_route_check")),
+        "expected demangled sample_rust::direct_route_check in unstripped Rust binary"
+    );
+    assert!(
+        !idx.functions
+            .iter()
+            .any(|f| f.name.starts_with("_ZN") && f.name.contains("direct_route_check")),
+        "expected Rust mangled symbol prefix removed after demangling"
+    );
+}
+
+#[test]
+fn static_dispatch_table_detection() {
+    let fx = fixtures();
+    let img = BinaryImage::open(&fx.rust_stripped, None).unwrap();
+    let idx = FunctionIndex::load(&img, IndexMode::EhFrame).unwrap();
+
+    let groups = detect_dispatch(&img, &idx, Some("^cmd/"), 3, false, 20).expect("detect_dispatch");
+    assert!(
+        !groups.is_empty(),
+        "expected static string->handler dispatch table for cmd/* entries"
+    );
+    let keys: Vec<&str> = groups[0].entries.iter().map(|e| e.key.as_str()).collect();
+    for expected in ["cmd/alpha", "cmd/beta", "cmd/gamma", "cmd/delta"] {
+        assert!(
+            keys.contains(&expected),
+            "expected {expected} in recovered dispatch group, got {keys:?}"
+        );
+    }
+    assert!(
+        groups[0].entries.iter().all(|e| e.handler_va.is_some()),
+        "expected resolved handler function VA for each dispatch table entry: {:?}",
+        groups[0].entries
+    );
 }

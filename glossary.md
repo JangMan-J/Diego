@@ -5,3 +5,7 @@
 - **`min_load_vaddr`**: Lowest mapped virtual address of the container (`PT_LOAD` min `p_vaddr` in ELF, `__TEXT.vmaddr` in Mach-O, `ImageBase` in PE).
 - **FDE**: DWARF Frame Description Entry in `.eh_frame`, declaring `[initial_location, initial_location + address_range)` for a native procedure.
 - **Normalized fingerprint**: SHA-256 over a function's machine bytes with relative branch/call displacements replaced by target symbol hashes and PC-relative data offsets masked out.
+- **Direct xref**: A code load (PC-relative `LEA`/`MOV`, `ADRP`+`ADD`/`LDR`, or a non-PIE absolute immediate) whose computed address equals the target data address.
+- **Indirect xref**: A code load that lands on a data slot (string header, pointer array element, `.got` entry, or first row of a table) pointing at the target, one hop removed.
+- **Dispatch table**: A run of fixed-stride data rows, each pairing a printable key string with a pointer to a recovered function start.
+- **Router**: A function that loads five or more distinct key strings sharing one prefix family (`x/a`, `x/b`, ...), typically a string-switch dispatcher.

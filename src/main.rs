@@ -1,9 +1,11 @@
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use diego::ghidra::{GhidraJobOptions, run_ghidra_job};
+use diego::xref::resolve_xrefs_for_strings;
 use diego::{
-    Arch, BinaryImage, CallGraph, FunctionEntry, FunctionIndex, IndexMode, diff_binaries,
-    extract_rtti, extract_strings, render_c_structs,
+    Arch, BinaryImage, CallGraph, DispatchKind, FunctionEntry, FunctionIndex, IndexMode, XrefKind,
+    XrefQuery, detect_dispatch, diff_binaries, extract_rtti, extract_strings, find_xrefs,
+    render_c_structs,
 };
 use regex::Regex;
 use serde_json::json;
@@ -19,6 +21,9 @@ Examples:
   diego callers ./app 'internal/config.Load'
   diego types ./app 'EndpointConfig$' -k struct
   diego strings ./app -f 'internal/config.Validate'
+  diego xref ./app 'config file not found'
+  diego function-at ./app 0x4a2f10
+  diego dispatch ./app -m '^cmd/'
   diego diff ./app-v1 ./app-v2 --decompile-modified
   diego decompile ./app 'internal/config.Load'";
 
@@ -170,6 +175,85 @@ enum Commands {
         /// Maximum number of strings to report (0 = no limit)
         #[arg(short = 'n', long, default_value_t = 200)]
         limit: usize,
+        /// Also list the function(s) that reference each reported string
+        #[arg(short = 'x', long)]
+        xref: bool,
+        /// Function table source (`auto`, `go`, or `eh-frame`)
+        #[arg(long, value_enum, default_value_t = IndexMode::Auto)]
+        mode: IndexMode,
+        /// Select architecture slice for Universal Mach-O binaries
+        #[arg(long, value_enum)]
+        arch: Option<Arch>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find which functions reference a string literal or data address
+    Xref {
+        /// Path to target binary
+        #[arg(value_name = "BINARY")]
+        binary: PathBuf,
+        /// Literal substring to locate in data (regex with -e, or a 0x<va> data address with --va)
+        #[arg(value_name = "STRING")]
+        target: String,
+        /// Interpret STRING as a regular expression over printable data runs
+        #[arg(short = 'e', long)]
+        regex: bool,
+        /// Interpret STRING as an exact 0x<va> data address instead of text
+        #[arg(long)]
+        va: bool,
+        /// Report one row per function instead of one row per reference site
+        #[arg(short = 'u', long)]
+        unique: bool,
+        /// Stop after N references (0 = no limit)
+        #[arg(short = 'n', long, default_value_t = 0)]
+        limit: usize,
+        /// Function table source (`auto`, `go`, or `eh-frame`)
+        #[arg(long, value_enum, default_value_t = IndexMode::Auto)]
+        mode: IndexMode,
+        /// Select architecture slice for Universal Mach-O binaries
+        #[arg(long, value_enum)]
+        arch: Option<Arch>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the function containing one or more code addresses
+    FunctionAt {
+        /// Path to target binary
+        #[arg(value_name = "BINARY")]
+        binary: PathBuf,
+        /// One or more 0x<va> code addresses (e.g. `ref` sites printed by `strings` or `xref`)
+        #[arg(required = true, value_name = "ADDRESS")]
+        addresses: Vec<String>,
+        /// Function table source (`auto`, `go`, or `eh-frame`)
+        #[arg(long, value_enum, default_value_t = IndexMode::Auto)]
+        mode: IndexMode,
+        /// Select architecture slice for Universal Mach-O binaries
+        #[arg(long, value_enum)]
+        arch: Option<Arch>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Detect string-keyed dispatch tables and string-switch router functions
+    Dispatch {
+        /// Path to target binary
+        #[arg(value_name = "BINARY")]
+        binary: PathBuf,
+        /// Keep only groups whose keys, handlers, or anchor match this regex
+        #[arg(short = 'm', long = "match", value_name = "REGEX")]
+        filter: Option<String>,
+        /// Minimum entries per table (routers need at least max(5, N) distinct keys)
+        #[arg(long, default_value_t = 3)]
+        min_entries: usize,
+        /// Also report string-switch router functions (one function comparing input against
+        /// many keys of the same prefix family, e.g. `cmd/a`, `cmd/b`)
+        #[arg(long)]
+        routers: bool,
+        /// Stop after N groups (0 = no limit)
+        #[arg(short = 'n', long, default_value_t = 50)]
+        limit: usize,
         /// Function table source (`auto`, `go`, or `eh-frame`)
         #[arg(long, value_enum, default_value_t = IndexMode::Auto)]
         mode: IndexMode,
@@ -315,6 +399,11 @@ enum Commands {
 }
 
 fn main() -> Result<()> {
+    // Exit quietly when stdout closes early (e.g. `diego search ... | head`).
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let cli = Cli::parse();
     match cli.cmd {
         Commands::Info {
@@ -536,6 +625,7 @@ fn main() -> Result<()> {
             regex,
             min_len,
             limit,
+            xref,
             mode,
             arch,
             json,
@@ -552,15 +642,238 @@ fn main() -> Result<()> {
                 None
             };
             let strings = extract_strings(&img, &idx, scope_vec.as_deref(), min_len, limit);
-            if json {
-                println!("{}", serde_json::to_string_pretty(&strings)?);
+            let refs = if xref {
+                let targets: Vec<(u64, String)> =
+                    strings.iter().map(|s| (s.va, s.value.clone())).collect();
+                resolve_xrefs_for_strings(&img, &idx, &targets)
             } else {
-                for s in strings {
+                HashMap::new()
+            };
+            let ref_fns = |va: u64| -> Vec<(u64, String)> {
+                let mut v: Vec<(u64, String)> = refs
+                    .get(&va)
+                    .map(|hs| hs.iter().map(|h| (h.func_start_va, h.func_name.clone())).collect())
+                    .unwrap_or_default();
+                v.sort();
+                v.dedup();
+                v
+            };
+            if json {
+                let out: Vec<_> = strings
+                    .iter()
+                    .map(|s| {
+                        let mut obj = serde_json::to_value(s).unwrap_or_default();
+                        if xref {
+                            obj["referenced_by"] = json!(ref_fns(s.va)
+                                .into_iter()
+                                .map(|(va, name)| json!({"va": format!("0x{va:x}"), "name": name}))
+                                .collect::<Vec<_>>());
+                        }
+                        obj
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                for s in &strings {
                     let site = s
                         .ref_from_va
                         .map(|v| format!(" (ref 0x{v:x})"))
                         .unwrap_or_default();
-                    println!("0x{:x}\t{:4}B{}\t{:?}", s.va, s.len, site, s.value);
+                    let mut line = format!("0x{:x}\t{:4}B{}\t{:?}", s.va, s.len, site, s.value);
+                    if xref {
+                        let fns = ref_fns(s.va);
+                        if !fns.is_empty() {
+                            const SHOW: usize = 8;
+                            let mut names: Vec<String> = fns
+                                .iter()
+                                .take(SHOW)
+                                .map(|(va, n)| format!("{n} (0x{va:x})"))
+                                .collect();
+                            if fns.len() > SHOW {
+                                names.push(format!("+{} more (use --json or `diego xref`)", fns.len() - SHOW));
+                            }
+                            line.push_str(&format!("\t<- {}", names.join(", ")));
+                        }
+                    }
+                    println!("{line}");
+                }
+            }
+        }
+        Commands::Xref {
+            binary,
+            target,
+            regex,
+            va,
+            unique,
+            limit,
+            mode,
+            arch,
+            json,
+        } => {
+            let t0 = Instant::now();
+            let img = BinaryImage::open(&binary, arch)?;
+            let idx = FunctionIndex::load(&img, mode)?;
+            let exact_va = if va { Some(parse_va(&target)?) } else { None };
+            let query = XrefQuery {
+                pattern: target.clone(),
+                use_regex: regex,
+                exact_va,
+                limit: if unique { 0 } else { limit },
+            };
+            let mut hits = find_xrefs(&img, &idx, &query)?;
+            if unique {
+                let mut seen = HashSet::new();
+                hits.retain(|h| seen.insert(h.func_start_va));
+                if limit > 0 {
+                    hits.truncate(limit);
+                }
+            }
+            let ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+            if json {
+                let rows: Vec<_> = hits
+                    .iter()
+                    .map(|h| {
+                        json!({
+                            "site_va": format!("0x{:x}", h.site_va),
+                            "kind": h.kind,
+                            "target_va": format!("0x{:x}", h.target_va),
+                            "via_va": h.via_va.map(|v| format!("0x{v:x}")),
+                            "value": h.target_value,
+                            "function": h.func_name,
+                            "function_va": format!("0x{:x}", h.func_start_va),
+                            "function_end_va": format!("0x{:x}", h.func_end_va),
+                            "source": h.func_source,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"xref_ms": ms, "count": rows.len(), "results": rows}))?
+                );
+            } else {
+                println!("# xref completed in {ms} ms — {} references", hits.len());
+                for h in &hits {
+                    let via = match (h.kind, h.via_va) {
+                        (XrefKind::IndirectData, Some(v)) => format!(" via 0x{v:x}"),
+                        _ => String::new(),
+                    };
+                    let src = if h.func_source.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\t{}", h.func_source)
+                    };
+                    println!(
+                        "0x{:x}\t{} (0x{:x})\t-> 0x{:x}{via}\t{:?}{src}",
+                        h.site_va, h.func_name, h.func_start_va, h.target_va, h.target_value
+                    );
+                }
+            }
+        }
+        Commands::FunctionAt {
+            binary,
+            addresses,
+            mode,
+            arch,
+            json,
+        } => {
+            let img = BinaryImage::open(&binary, arch)?;
+            let idx = FunctionIndex::load(&img, mode)?;
+            let mut rows = Vec::new();
+            for a in &addresses {
+                let va = parse_va(a)?;
+                let f = idx.function_at(va);
+                rows.push((va, f));
+            }
+            if json {
+                let out: Vec<_> = rows
+                    .iter()
+                    .map(|(va, f)| match f {
+                        Some(f) => json!({
+                            "address": format!("0x{va:x}"),
+                            "function": f.name,
+                            "start_va": format!("0x{:x}", f.start_va),
+                            "end_va": format!("0x{:x}", f.end_va),
+                            "offset": va - f.start_va,
+                            "source": f.source,
+                        }),
+                        None => json!({"address": format!("0x{va:x}"), "function": null}),
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                for (va, f) in rows {
+                    match f {
+                        Some(f) => println!(
+                            "0x{va:x}\t{}+0x{:x}\t[0x{:x}..0x{:x})\t{}",
+                            f.name,
+                            va - f.start_va,
+                            f.start_va,
+                            f.end_va,
+                            f.source
+                        ),
+                        None => {
+                            let region = img
+                                .sections
+                                .iter()
+                                .find(|s| s.size > 0 && va >= s.vaddr && va < s.vaddr + s.size as u64)
+                                .map(|s| {
+                                    if s.executable {
+                                        format!("in {} but outside recovered function bounds", s.name)
+                                    } else {
+                                        format!("data address in {} (try `diego xref --va 0x{va:x}`)", s.name)
+                                    }
+                                })
+                                .unwrap_or_else(|| "not mapped".to_string());
+                            println!("0x{va:x}\t<no containing function: {region}>")
+                        }
+                    }
+                }
+            }
+        }
+        Commands::Dispatch {
+            binary,
+            filter,
+            min_entries,
+            routers,
+            limit,
+            mode,
+            arch,
+            json,
+        } => {
+            let t0 = Instant::now();
+            let img = BinaryImage::open(&binary, arch)?;
+            let idx = FunctionIndex::load(&img, mode)?;
+            let mut groups =
+                detect_dispatch(&img, &idx, filter.as_deref(), min_entries, routers, 0)?;
+            if limit > 0 {
+                groups.truncate(limit);
+            }
+            let ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"dispatch_ms": ms, "count": groups.len(), "groups": groups}))?
+                );
+            } else {
+                println!("# dispatch scan completed in {ms} ms — {} groups", groups.len());
+                for g in &groups {
+                    let kind = match g.kind {
+                        DispatchKind::DataTable => "table",
+                        DispatchKind::CodeRouter => "router",
+                    };
+                    let stride = g.stride.map(|s| format!(" stride={s}")).unwrap_or_default();
+                    println!(
+                        "{kind} {} @ 0x{:x}{stride} ({} entries)",
+                        g.anchor_name,
+                        g.anchor_va,
+                        g.entries.len()
+                    );
+                    for e in &g.entries {
+                        match (&e.handler_name, e.handler_va) {
+                            (Some(n), Some(v)) => println!("  {:?} -> {n} (0x{v:x})", e.key),
+                            _ => println!("  {:?}", e.key),
+                        }
+                    }
                 }
             }
         }
@@ -870,6 +1183,15 @@ fn run_callgraph_query(
         }
     }
     Ok(())
+}
+
+fn parse_va(s: &str) -> Result<u64> {
+    let t = s.trim();
+    let hex = t
+        .strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .ok_or_else(|| anyhow::anyhow!("address {s:?} must be 0x-prefixed hex"))?;
+    Ok(u64::from_str_radix(hex, 16)?)
 }
 
 fn format_decompiled_human(report: &serde_json::Value) -> String {

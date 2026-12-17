@@ -99,8 +99,8 @@ pub fn load_ehframe_index(img: &BinaryImage) -> Result<FunctionIndex> {
         dedup.push((s, e));
     }
 
-    // Build Rust panic Location map: Location VA -> "path/to/file.rs:line"
-    let (rust_locations, recovered_files) = scan_rust_panic_locations(img);
+    // Build Rust panic Location & structured Metadata map: anchor VA -> SourceAnchor
+    let (rust_anchors, recovered_files) = scan_rust_source_anchors(img);
 
     let text_start = dedup.first().map(|&(s, _)| s).unwrap_or(0);
     let text_end = dedup.iter().map(|&(_, e)| e).max().unwrap_or(0);
@@ -108,15 +108,21 @@ pub fn load_ehframe_index(img: &BinaryImage) -> Result<FunctionIndex> {
     let functions: Vec<FunctionEntry> = dedup
         .into_par_iter()
         .map(|(start_va, end_va)| {
-            let source = if !rust_locations.is_empty() {
-                find_referenced_rust_location(img, start_va, end_va, &rust_locations)
-                    .unwrap_or_default()
+            let anchor = if !rust_anchors.is_empty() {
+                find_referenced_rust_anchor(img, start_va, end_va, &rust_anchors)
             } else {
-                String::new()
+                None
             };
+            let source = anchor
+                .as_ref()
+                .map(|a| a.source.clone())
+                .unwrap_or_default();
 
             let name = if let Some(sym) = img.symbols.get(&start_va) {
-                sym.clone()
+                demangle_symbol(sym)
+            } else if let Some(hint) = anchor.as_ref().and_then(|a| a.symbol_hint.as_deref()) {
+                let clean = sanitize_ident(hint);
+                format!("fn_0x{start_va:x}__{clean}")
             } else if !source.is_empty() {
                 let stem = source
                     .split(':')
@@ -126,10 +132,7 @@ pub fn load_ehframe_index(img: &BinaryImage) -> Result<FunctionIndex> {
                     .next()
                     .unwrap_or("fn")
                     .trim_end_matches(".rs");
-                let clean: String = stem
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                    .collect();
+                let clean = sanitize_ident(stem);
                 format!("fn_0x{start_va:x}__{clean}")
             } else {
                 format!("fn_0x{start_va:x}")
@@ -334,9 +337,93 @@ fn decode_sleb128(buf: &[u8], mut pos: usize, end: usize) -> Option<(i64, usize)
     Some((res, pos))
 }
 
-/// Scan mapped read-only and relro data sections in parallel for Rust `core::panic::Location`
-/// descriptors: `{ file_ptr: u64, file_len: u64, line: u32, col: u32 }` (24 bytes, 8-byte aligned).
+#[derive(Debug, Clone)]
+pub(crate) struct SourceAnchor {
+    pub source: String,
+    pub symbol_hint: Option<String>,
+}
+
+/// Demangle Rust (`v0` `_RNv...` and `legacy` `_ZN...17h<hex>E`) and common Itanium C++ `_ZN...E`
+/// symbols into human-readable qualified names.
+pub fn demangle_symbol(raw: &str) -> String {
+    if let Ok(d) = rustc_demangle::try_demangle(raw) {
+        return format!("{d:#}");
+    }
+    if let Some(stripped) = raw.strip_prefix('_') {
+        if let Ok(d) = rustc_demangle::try_demangle(stripped) {
+            return format!("{d:#}");
+        }
+    }
+    if let Some(cpp) = try_demangle_itanium_simple(raw) {
+        return cpp;
+    }
+    raw.to_string()
+}
+
+fn try_demangle_itanium_simple(raw: &str) -> Option<String> {
+    let s = raw
+        .strip_prefix("__ZN")
+        .or_else(|| raw.strip_prefix("_ZN"))?;
+    let mut rest = s.strip_prefix('K').unwrap_or(s);
+    let mut parts = Vec::new();
+    if let Some(after_st) = rest.strip_prefix("St") {
+        parts.push("std".to_string());
+        rest = after_st;
+    }
+    while !rest.is_empty() && !rest.starts_with('E') {
+        let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 {
+            return None;
+        }
+        let n: usize = rest[..digits_len].parse().ok()?;
+        rest = &rest[digits_len..];
+        if n == 0 || rest.len() < n {
+            return None;
+        }
+        parts.push(rest[..n].to_string());
+        rest = &rest[n..];
+    }
+    if parts.len() >= 2 && rest.starts_with('E') {
+        Some(parts.join("::"))
+    } else {
+        None
+    }
+}
+
+fn sanitize_ident(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_sep = false;
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "fn".to_string()
+    } else {
+        out
+    }
+}
+
 pub(crate) fn scan_rust_panic_locations(img: &BinaryImage) -> (HashMap<u64, String>, Vec<String>) {
+    let (anchors, files) = scan_rust_source_anchors(img);
+    let locs = anchors
+        .into_iter()
+        .map(|(k, v)| (k, v.source))
+        .collect();
+    (locs, files)
+}
+
+/// Scan mapped non-executable sections in parallel for Rust `core::panic::Location` descriptors,
+/// structured `Metadata`/`Callsite` descriptors (`module_path` + `.rs` `file`), and `.got` aliases.
+fn scan_rust_source_anchors(img: &BinaryImage) -> (HashMap<u64, SourceAnchor>, Vec<String>) {
     let mut ranges: Vec<(u64, &[u8])> = Vec::new();
     if !img.sections.is_empty() {
         for sec in &img.sections {
@@ -394,7 +481,7 @@ pub(crate) fn scan_rust_panic_locations(img: &BinaryImage) -> (HashMap<u64, Stri
         }
     }
 
-    let found: Vec<(Option<(u64, u32)>, String)> = blocks
+    let found: Vec<(Vec<(u64, SourceAnchor)>, String)> = blocks
         .into_par_iter()
         .flat_map_iter(|(base_va, bytes, start, end)| {
             let mut local = Vec::new();
@@ -406,17 +493,25 @@ pub(crate) fn scan_rust_panic_locations(img: &BinaryImage) -> (HashMap<u64, Stri
                     if let Some(fptr) = img.read_u64_relocated(loc_va) {
                         if let Some(fbytes) = img.slice_at_va(fptr, flen as usize) {
                             if is_rust_source_path(fbytes) {
-                                if let Ok(s) = std::str::from_utf8(fbytes) {
+                                if let Ok(path_str) = std::str::from_utf8(fbytes) {
+                                    let mut bindings = Vec::new();
                                     let line = read_le_u32(bytes, off + 16);
                                     let col = read_le_u32(bytes, off + 20);
-                                    let panic_loc = if (1..=500_000).contains(&line)
-                                        && (1..=10_000).contains(&col)
+                                    if (1..=500_000).contains(&line) && (1..=10_000).contains(&col)
                                     {
-                                        Some((loc_va, line))
-                                    } else {
-                                        None
-                                    };
-                                    local.push((panic_loc, s.to_string()));
+                                        bindings.push((
+                                            loc_va,
+                                            SourceAnchor {
+                                                source: format!("{path_str}:{line}"),
+                                                symbol_hint: None,
+                                            },
+                                        ));
+                                    } else if let Some(meta_bindings) =
+                                        try_parse_rust_metadata_anchor(img, loc_va, path_str)
+                                    {
+                                        bindings.extend(meta_bindings);
+                                    }
+                                    local.push((bindings, path_str.to_string()));
                                 }
                             }
                         }
@@ -428,17 +523,127 @@ pub(crate) fn scan_rust_panic_locations(img: &BinaryImage) -> (HashMap<u64, Stri
         })
         .collect();
 
-    let mut locs = HashMap::with_capacity(found.len());
+    let mut anchors = HashMap::with_capacity(found.len() * 2);
     let mut unique_files = HashSet::new();
-    for (panic_loc, path_str) in found {
-        unique_files.insert(path_str.clone());
-        if let Some((loc_va, line)) = panic_loc {
-            locs.insert(loc_va, format!("{path_str}:{line}"));
+    for (bindings, path_str) in found {
+        unique_files.insert(path_str);
+        for (va, anchor) in bindings {
+            anchors.entry(va).or_insert(anchor);
         }
     }
+
+    // Propagate through `.got` / `__got` pointer slots so PIC/GOT loads resolve in O(1)
+    for got_name in [".got", ".got.plt", "__got", "__DATA_CONST,__got"] {
+        if let Some(sec) = img.section(got_name) {
+            if let Some(bytes) = img.slice_at_va(sec.vaddr, sec.size) {
+                let mut off = 0usize;
+                while off + 8 <= bytes.len() {
+                    let slot_va = sec.vaddr + off as u64;
+                    if let Some(target) = img.read_u64_relocated(slot_va) {
+                        if let Some(existing) = anchors.get(&target).cloned() {
+                            anchors.entry(slot_va).or_insert(existing);
+                        }
+                    }
+                    off += 8;
+                }
+            }
+        }
+    }
+
     let mut files: Vec<String> = unique_files.into_iter().collect();
     files.sort_unstable();
-    (locs, files)
+    (anchors, files)
+}
+
+fn try_parse_rust_metadata_anchor(
+    img: &BinaryImage,
+    file_field_va: u64,
+    file_path: &str,
+) -> Option<Vec<(u64, SourceAnchor)>> {
+    // Check `module_path: Option<&'static str>` at `file_field_va - 16`
+    let mod_field_va = file_field_va.checked_sub(16)?;
+    let mod_ptr = img.read_u64_relocated(mod_field_va)?;
+    let mod_len = img.read_u64_raw(mod_field_va + 8)? as usize;
+    if !(3..=256).contains(&mod_len) {
+        return None;
+    }
+    let mod_bytes = img.slice_at_va(mod_ptr, mod_len)?;
+    let mod_str = std::str::from_utf8(mod_bytes).ok()?;
+    if !is_rust_module_path(mod_str) {
+        return None;
+    }
+
+    let mut line_num: Option<u32> = None;
+    let mut span_name: Option<&str> = None;
+
+    // In `tracing_core::Metadata<'static>`, `name: &'static str` is at `file_field_va - 0x50`
+    if let Some(name_field_va) = file_field_va.checked_sub(0x50) {
+        if let (Some(nptr), Some(nlen)) = (
+            img.read_u64_relocated(name_field_va),
+            img.read_u64_raw(name_field_va + 8),
+        ) {
+            if (1..=320).contains(&nlen) {
+                if let Some(nbytes) = img.slice_at_va(nptr, nlen as usize) {
+                    if let Ok(nstr) = std::str::from_utf8(nbytes) {
+                        if let Some((_, tail)) = nstr.rsplit_once(':') {
+                            if let Ok(ln) = tail.trim().parse::<u32>() {
+                                if (1..=500_000).contains(&ln) {
+                                    line_num = Some(ln);
+                                }
+                            }
+                        }
+                        if is_rust_ident(nstr) {
+                            span_name = Some(nstr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let source = match line_num {
+        Some(ln) => format!("{file_path}:{ln}"),
+        None => file_path.to_string(),
+    };
+    let hint = match span_name {
+        Some(sp) => format!("{mod_str}::{sp}"),
+        None => mod_str.to_string(),
+    };
+    let anchor = SourceAnchor {
+        source,
+        symbol_hint: Some(hint),
+    };
+
+    let mut out = vec![(file_field_va, anchor.clone())];
+    if let Some(meta_va) = file_field_va.checked_sub(0x60) {
+        out.push((meta_va, anchor.clone()));
+    }
+    // Adjacent static / vtable anchor immediately following Metadata (`+0x18`)
+    out.push((file_field_va + 0x18, anchor.clone()));
+
+    // Follow `callsite` pointer at `file_field_va - 0x20` (`DefaultCallsite` + `Interest` at `+8`)
+    if let Some(cs_field_va) = file_field_va.checked_sub(0x20) {
+        if let Some(cs_va) = img.read_u64_relocated(cs_field_va) {
+            if img.va_to_offset(cs_va).is_some() {
+                out.push((cs_va, anchor.clone()));
+                out.push((cs_va + 8, anchor));
+            }
+        }
+    }
+    Some(out)
+}
+
+fn is_rust_module_path(s: &str) -> bool {
+    if s.is_empty() || !s.bytes().next().unwrap().is_ascii_alphabetic() && !s.starts_with('_') {
+        return false;
+    }
+    s.split("::").all(is_rust_ident)
+}
+
+fn is_rust_ident(s: &str) -> bool {
+    !s.is_empty()
+        && (s.bytes().next().unwrap().is_ascii_alphabetic() || s.starts_with('_'))
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 #[inline]
@@ -451,12 +656,12 @@ fn is_rust_source_path(fbytes: &[u8]) -> bool {
     })
 }
 
-fn find_referenced_rust_location(
+fn find_referenced_rust_anchor(
     img: &BinaryImage,
     start_va: u64,
     end_va: u64,
-    locs: &HashMap<u64, String>,
-) -> Option<String> {
+    anchors: &HashMap<u64, SourceAnchor>,
+) -> Option<SourceAnchor> {
     let len = (end_va.saturating_sub(start_va) as usize).min(65536);
     let code = img.slice_at_va(start_va, len)?;
     if img.arch == Arch::X86_64 {
@@ -464,19 +669,30 @@ fn find_referenced_rust_location(
             let b0 = code[i];
             if i + 7 <= code.len()
                 && (b0 == 0x48 || b0 == 0x4c)
-                && code[i + 1] == 0x8d
+                && (code[i + 1] == 0x8d || code[i + 1] == 0x8b)
                 && (code[i + 2] & 0xc7) == 0x05
             {
                 let disp = read_le_i32(code, i + 3) as i64;
                 let target = (start_va + i as u64 + 7).wrapping_add(disp as u64);
-                if let Some(loc) = locs.get(&target) {
-                    return Some(loc.clone());
+                if let Some(a) = anchors.get(&target) {
+                    return Some(a.clone());
+                }
+            } else if i + 6 <= code.len() && b0 == 0x8b && (code[i + 1] & 0xc7) == 0x05 {
+                let disp = read_le_i32(code, i + 2) as i64;
+                let target = (start_va + i as u64 + 6).wrapping_add(disp as u64);
+                if let Some(a) = anchors.get(&target) {
+                    return Some(a.clone());
+                }
+            } else if i + 7 <= code.len() && (b0 == 0x80 || b0 == 0x83) && code[i + 1] == 0x3d {
+                let disp = read_le_i32(code, i + 2) as i64;
+                let target = (start_va + i as u64 + 7).wrapping_add(disp as u64);
+                if let Some(a) = anchors.get(&target) {
+                    return Some(a.clone());
                 }
             } else if !img.is_pie && (0xb8..=0xbf).contains(&b0) && i + 5 <= code.len() {
-                // `mov eXX, imm32` (and `41 b8..bf` for `mov r8d..r15d, imm32`) in static ET_EXEC code
                 let target = read_le_u32(code, i + 1) as u64;
-                if let Some(loc) = locs.get(&target) {
-                    return Some(loc.clone());
+                if let Some(a) = anchors.get(&target) {
+                    return Some(a.clone());
                 }
             } else if !img.is_pie
                 && (b0 == 0x48 || b0 == 0x49)
@@ -484,10 +700,9 @@ fn find_referenced_rust_location(
                 && code[i + 1] == 0xc7
                 && (0xc0..=0xc7).contains(&code[i + 2])
             {
-                // `mov r64, imm32`
                 let target = read_le_i32(code, i + 3) as i64 as u64;
-                if let Some(loc) = locs.get(&target) {
-                    return Some(loc.clone());
+                if let Some(a) = anchors.get(&target) {
+                    return Some(a.clone());
                 }
             }
         }
@@ -497,7 +712,6 @@ fn find_referenced_rust_location(
             let insn = read_le_u32(code, i);
             let pc = start_va + i as u64;
             if (insn & 0x9f00_0000) == 0x9000_0000 {
-                // ADRP
                 let rd = (insn & 0x1f) as usize;
                 let immlo = ((insn >> 29) & 0x3) as i64;
                 let immhi = (((insn >> 5) & 0x7ffff) as i64) << 2;
@@ -507,15 +721,24 @@ fn find_referenced_rust_location(
                 }
                 last_adrp[rd] = (pc & !0xfff).wrapping_add((imm << 12) as u64);
             } else if (insn & 0xff80_0000) == 0x9100_0000 {
-                // ADD Xd, Xn, #imm12
                 let rn = ((insn >> 5) & 0x1f) as usize;
                 let imm12 = ((insn >> 10) & 0xfff) as u64;
                 let shift = if ((insn >> 22) & 1) != 0 { 12 } else { 0 };
                 let base = last_adrp[rn];
                 if base != 0 {
                     let target = base.wrapping_add(imm12 << shift);
-                    if let Some(loc) = locs.get(&target) {
-                        return Some(loc.clone());
+                    if let Some(a) = anchors.get(&target) {
+                        return Some(a.clone());
+                    }
+                }
+            } else if (insn & 0xffc0_0000) == 0xf940_0000 {
+                let rn = ((insn >> 5) & 0x1f) as usize;
+                let imm12 = ((insn >> 10) & 0xfff) as u64;
+                let base = last_adrp[rn];
+                if base != 0 {
+                    let target = base.wrapping_add(imm12 << 3);
+                    if let Some(a) = anchors.get(&target) {
+                        return Some(a.clone());
                     }
                 }
             }

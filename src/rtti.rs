@@ -862,16 +862,19 @@ fn extract_strings_from_code(
             }
         }
 
-        // Match LEA ptr_reg with MOV len_reg preferring exact consecutive Go ABI register pairs & closest distance
+        // Match LEA ptr_reg with MOV len_reg preferring Go ABIInternal or SysV `&str` register pairs
         for &(lea_i, ptr_reg, site_va, target_va) in &leas {
             let expected_len_reg = x86_next_go_abi_reg(ptr_reg);
             let mut cands: Vec<(bool, usize, usize)> = imms
                 .iter()
                 .filter_map(|&(imm_i, len_reg, imm)| {
                     let dist = lea_i.abs_diff(imm_i);
-                    if dist <= 28 && len_reg != ptr_reg {
-                        let abi_pair = expected_len_reg == Some(len_reg)
-                            || (ptr_reg == 7 && len_reg == 6); // SysV RDI/RSI for Rust
+                    if dist <= 28 && (len_reg != ptr_reg || imm_i < lea_i) {
+                        let sysv_pair = matches!(
+                            (ptr_reg, len_reg),
+                            (7, 6) | (6, 2) | (2, 1) | (1, 8) | (8, 9) | (0, 2)
+                        );
+                        let abi_pair = expected_len_reg == Some(len_reg) || sysv_pair;
                         Some((!abi_pair, dist, imm))
                     } else {
                         None

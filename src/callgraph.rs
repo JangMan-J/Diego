@@ -21,9 +21,9 @@ impl CallGraph {
                     return local;
                 };
                 if img.arch == Arch::X86_64 {
-                    scan_x86_64_edges(f.start_va, caller_idx, code, &lookup_entry, &mut local);
+                    scan_x86_64_edges(img, f.start_va, caller_idx, code, &lookup_entry, &mut local);
                 } else if img.arch == Arch::Aarch64 {
-                    scan_aarch64_edges(f.start_va, caller_idx, code, &lookup_entry, &mut local);
+                    scan_aarch64_edges(img, f.start_va, caller_idx, code, &lookup_entry, &mut local);
                 }
                 local
             })
@@ -63,6 +63,7 @@ impl CallGraph {
 }
 
 fn scan_x86_64_edges(
+    img: &BinaryImage,
     base_va: u64,
     caller_idx: usize,
     code: &[u8],
@@ -90,22 +91,50 @@ fn scan_x86_64_edges(
                     });
                 }
             }
+        } else if op == 0xff && i + 6 <= n && (code[i + 1] == 0x15 || code[i + 1] == 0x25) {
+            // `call *[rip + disp32]` / `jmp *[rip + disp32]` via .got
+            let disp = read_le_i32(code, i + 2) as i64;
+            let site = base_va + i as u64;
+            let got_va = (site + 6).wrapping_add(disp as u64);
+            if let Some(dest) = img.read_u64_relocated(got_va) {
+                if let Some(callee_idx) = lookup_entry(dest) {
+                    if code[i + 1] == 0x15 || callee_idx != caller_idx {
+                        out.push(CallEdge {
+                            caller_idx,
+                            callee_idx,
+                            site_va: site,
+                            kind: if code[i + 1] == 0x15 {
+                                EdgeKind::DirectCall
+                            } else {
+                                EdgeKind::TailJump
+                            },
+                        });
+                    }
+                }
+            }
         } else if (op == 0x48 || op == 0x4c)
             && i + 7 <= n
-            && code[i + 1] == 0x8d
+            && (code[i + 1] == 0x8d || code[i + 1] == 0x8b)
             && (code[i + 2] & 0xc7) == 0x05
         {
             let disp = read_le_i32(code, i + 3) as i64;
             let site = base_va + i as u64;
-            let dest = (site + 7).wrapping_add(disp as u64);
-            if let Some(callee_idx) = lookup_entry(dest) {
-                if callee_idx != caller_idx {
-                    out.push(CallEdge {
-                        caller_idx,
-                        callee_idx,
-                        site_va: site,
-                        kind: EdgeKind::CodeRef,
-                    });
+            let raw_target = (site + 7).wrapping_add(disp as u64);
+            let dest_opt = if code[i + 1] == 0x8d {
+                Some(raw_target)
+            } else {
+                img.read_u64_relocated(raw_target)
+            };
+            if let Some(dest) = dest_opt {
+                if let Some(callee_idx) = lookup_entry(dest) {
+                    if callee_idx != caller_idx {
+                        out.push(CallEdge {
+                            caller_idx,
+                            callee_idx,
+                            site_va: site,
+                            kind: EdgeKind::CodeRef,
+                        });
+                    }
                 }
             }
         }
@@ -113,6 +142,7 @@ fn scan_x86_64_edges(
 }
 
 fn scan_aarch64_edges(
+    img: &BinaryImage,
     base_va: u64,
     caller_idx: usize,
     code: &[u8],
@@ -168,6 +198,25 @@ fn scan_aarch64_edges(
                             site_va: site,
                             kind: EdgeKind::CodeRef,
                         });
+                    }
+                }
+            }
+        } else if (insn & 0xffc0_0000) == 0xf940_0000 {
+            // LDR Xd, [Xn, #imm12*8] (GOT load)
+            let rn = ((insn >> 5) & 0x1f) as usize;
+            let imm12 = ((insn >> 10) & 0xfff) as u64;
+            if adrp_regs[rn] != 0 {
+                let got_va = adrp_regs[rn].wrapping_add(imm12 << 3);
+                if let Some(dest) = img.read_u64_relocated(got_va) {
+                    if let Some(callee_idx) = lookup_entry(dest) {
+                        if callee_idx != caller_idx {
+                            out.push(CallEdge {
+                                caller_idx,
+                                callee_idx,
+                                site_va: site,
+                                kind: EdgeKind::CodeRef,
+                            });
+                        }
                     }
                 }
             }

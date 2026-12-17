@@ -6,11 +6,16 @@ pub mod image;
 pub mod pclntab;
 pub mod rtti;
 pub mod toolchain;
+pub mod xref;
 
 pub use diff::diff_binaries;
 pub use image::{BinaryImage, MappedSegment, SectionInfo};
 pub use rtti::{extract_rtti, extract_strings, render_c_structs};
 pub use toolchain::{ToolchainInfo, detect_toolchain};
+pub use xref::{
+    DispatchEntry, DispatchGroup, DispatchKind, XrefHit, XrefKind, XrefQuery, detect_dispatch,
+    find_xrefs,
+};
 
 use anyhow::Result;
 use clap::ValueEnum;
@@ -103,6 +108,18 @@ impl FunctionIndex {
         Ok(idx)
     }
 
+    pub fn function_index_at(&self, va: u64) -> Option<usize> {
+        match self.functions.binary_search_by_key(&va, |f| f.start_va) {
+            Ok(i) => Some(i),
+            Err(pos) if pos > 0 && va < self.functions[pos - 1].end_va => Some(pos - 1),
+            _ => None,
+        }
+    }
+
+    pub fn function_at(&self, va: u64) -> Option<&FunctionEntry> {
+        self.function_index_at(va).map(|i| &self.functions[i])
+    }
+
     pub fn select(
         &self,
         selectors: &[String],
@@ -134,14 +151,11 @@ impl FunctionIndex {
                             }
                             continue;
                         }
-                        if let Err(pos) = self.functions.binary_search_by_key(&va, |f| f.start_va) {
-                            if pos > 0 && va < self.functions[pos - 1].end_va {
-                                let f = &self.functions[pos - 1];
-                                if seen.insert(f.start_va) {
-                                    out.push(f.clone());
-                                }
-                                continue;
+                        if let Some(f) = self.function_at(va) {
+                            if seen.insert(f.start_va) {
+                                out.push(f.clone());
                             }
+                            continue;
                         }
                     }
                 }

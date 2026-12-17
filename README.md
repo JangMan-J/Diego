@@ -16,14 +16,17 @@ Built for unencrypted 64-bit `x86_64` and `arm64` binaries that still carry runt
 
 - **Instant function and toolchain lookup.** Lists detected source languages (`go`, `rust`, `c++`, `c`), compiler and linker signatures, linked runtimes or allocators, function ranges, and `file:line` origins across stripped binaries via `info` and `search`.
 - **Stripped Rust and C++ fallback.** Falls back automatically under `--mode auto` to `.eh_frame` unwind records when Go metadata is absent, recovering procedure boundaries and attributing stripped PIE or static `ET_EXEC` Rust routines to `.rs:line` panic locations across full read-only data sections.
-- **Whole-binary call navigation.** Traces incoming callers (`callers`) and outgoing callees or closures (`callees`) across hundreds of thousands of functions in under a second without starting a JVM.
+- **Whole-binary call navigation.** Traces incoming callers (`callers`) and outgoing callees or closures (`callees`) across hundreds of thousands of functions in under a second without starting a JVM, including calls routed through `.got` slots.
+- **From a string to the code that uses it.** `xref` finds the functions that load a given text, regex match, or data address, directly or through one level of pointer tables; `function-at` turns any code address into its containing function, and `strings --xref` lists the referencing functions next to each recovered literal.
+- **Names for unnamed functions.** Demangles Rust (`v0` and legacy) and C++ symbols when a symbol table survives, and on stripped Rust names functions after the structured logging/tracing metadata they reference (`module::path` plus `file.rs:line`).
+- **String-keyed dispatch tables.** `dispatch` recovers static tables that map a string key to a handler function, the usual shape behind command, RPC, and plugin registries; `--routers` also flags functions that compare one input against a family of keys.
 - **Type and string recovery.** Extracts Go struct definitions with field offsets and tags (`types -k struct`), interface dispatch bindings (`types --itabs`), and non-NUL-terminated UTF-8 string constants (`strings -f <fn>`).
 - **Noise-free release diffing.** Compares two builds with `diff <old> <new>` while ignoring shifted memory addresses and alignment padding, isolating functions whose logic, callees, or constants actually changed.
 - **Targeted headless Ghidra decompilation.** Decompiles only the functions you ask for (`decompile`), pre-labeling their callees, Go types, interface tables, and string literals inside a cached `-noanalysis` `.gpr` project that also plugs directly into `REA_GHIDRA_PROJECT_PATH`.
 
 ## Get started
 
-`info`, `search`, `callers`, `callees`, `types`, `strings`, and `diff` run standalone with no runtime dependencies. `decompile` and `seed-gpr` use a local Ghidra 12.x installation (`GHIDRA_INSTALL_DIR`) and JDK 21+ (`JAVA_HOME`). Install the `diego` binary from git or a local checkout:
+`info`, `search`, `callers`, `callees`, `xref`, `function-at`, `dispatch`, `types`, `strings`, and `diff` run standalone with no runtime dependencies. `decompile` and `seed-gpr` use a local Ghidra 12.x installation (`GHIDRA_INSTALL_DIR`) and JDK 21+ (`JAVA_HOME`). Install the `diego` binary from git or a local checkout:
 
 ```sh
 cargo install --git https://github.com/JangMan-J/GoneIn60ms
@@ -53,11 +56,21 @@ The first `decompile` call creates a reusable `-noanalysis` Ghidra project under
 | `diego search <bin> [pattern]` | Locate functions by regex, literal substring (`-F`), or original source file path (`-s`). |
 | `diego callers <bin> <fn>` | See which routines call `<fn>` directly, or walk upstream call chains with `-d <depth>`. |
 | `diego callees <bin> <fn>` | Inspect routines and closures invoked by `<fn>` before deciding which helpers to decompile next. |
+| `diego xref <bin> <string>` | List functions that reference a literal (`-e` for regex, `--va` for a data address); `-u` gives one row per function. |
+| `diego function-at <bin> <0xva...>` | Name the function (and offset) containing each code address, such as `ref` sites printed by `strings`. |
+| `diego dispatch <bin>` | Recover string-to-handler tables; filter keys with `-m <regex>`, add `--routers` for string-switch functions. |
 | `diego types <bin> [pattern]` | Inspect Go struct layouts (`-k struct`), export C headers (`--c-header`), or list interface tables (`--itabs`). |
-| `diego strings <bin> [-f <fn>]` | Pull readable UTF-8 literals out of a specific function (`-f`) or across all read-only data sections. |
+| `diego strings <bin> [-f <fn>]` | Pull readable UTF-8 literals out of a specific function (`-f`) or across all read-only data sections; `-x` adds the referencing functions. |
 | `diego diff <old> <new>` | Spot added, removed, and modified functions between two releases; add `--decompile-modified` to read the new C code. |
 | `diego decompile <bin> <fn...>` | Decompile named functions, `0x<va>` addresses, or regex matches (`-e`) in parallel across `-j <workers>`. |
 | `diego seed-gpr <bin> [dir]` | Pre-populate a `.gpr` project for a package slice (`-m <regex>`) so Ghidra GUI or `rea` opens ready to query. |
+
+To find the handler behind a request name or error message in a stripped binary, then see what it calls:
+
+```sh
+diego xref ./server 'config/reload' -u
+diego callees ./server 0x4a2f10
+```
 
 To compare two versions of a service, filter to one subsystem, and immediately decompile the changed routines:
 
@@ -79,6 +92,10 @@ REA_GHIDRA_PROJECT_PATH=/var/tmp/$USER-diego/projects/app-810cd92324540c22/app.g
 Standard disassemblers stall on large Go and Rust executables for two reasons: Go binaries linked with newer toolchains or custom linker scripts often fail Ghidra's built-in Go bootstrap (for example when `.gopclntab` is folded into `.lrodata`, `runtime.firstmoduledata` fields are populated via `.rela.dyn` `R_*_RELATIVE` relocations, or `.go.buildinfo` declares a Go version newer than Ghidra's bundled JSON snapshots), and falling back to generic recursive disassembly forces a single-threaded crawl across tens or hundreds of megabytes of `.text`.
 
 `diego` sidesteps that crawl by reading the binary's own function-boundary tables directly from a read-only `mmap` (`src/image.rs`). On Go binaries (`src/pclntab.rs`), it resolves `moduledata` and `textsectmap` through relocated pointers, verifies `maxpc - minpc` against `ftab`, and decodes function spans and `file:line` records in parallel via `rayon` (including Go 1.27 and 1.28 builds). For RTTI (`src/rtti.rs`), it detects both Go 1.18–1.26 `typelinks`/`itablinks` slices and Go 1.27+ contiguous `typedesclen`/`itaboffset` type streams, following pointer fields transitively so structs referenced only by pointer remain visible, and pairs PC-relative address loads with consecutive Go `abi-internal` length registers to recover inline strings that have no NUL terminator. On non-Go binaries (`src/ehframe.rs`), it decodes DWARF `.eh_frame` CIE/FDE ranges and scans non-executable data sections in parallel for 24-byte Rust `core::panic::Location` descriptors, matching both RIP-relative `LEA` references in PIE binaries and 32-bit immediate pointer loads in static `ET_EXEC` binaries. Language, compiler, linker, and runtime identification (`src/toolchain.rs`) combines section and loader markers (`.go.buildinfo`, `.comment`, `.interp`, `.debug_gdb_scripts` pretty-printer entries, `.dep-v0`, `__lcxx_override`, and static `ET_EXEC` base addresses such as `0x200000` for `lld`/`mold` versus `0x400000` for GNU `bfd`/`gold`) with an XOR-encoded parallel signature pass for C++ standard libraries (`libc++`, `libstdc++`), allocators (`mimalloc`, `jemalloc`, `tcmalloc`), `cgo`, and C libraries (`musl`, `glibc`) even when `.comment` and standard `/rustc/` paths have been stripped or remapped.
+
+Cross-references (`src/xref.rs`) work from the data side first. `diego` locates each occurrence of the requested text in non-executable sections (and, for a substring, the enclosing NUL- or control-delimited string), then builds a one-hop map of data slots that point at those addresses: `(ptr, len)` string headers, C string pointer arrays, `.got` entries, and the first row of any homogeneous table that contains them. A parallel pass over all recovered functions decodes PC-relative `LEA`/`MOV` loads (x86-64), `ADRP`+`ADD`/`LDR` pairs (arm64), and 32-bit absolute immediates in non-PIE executables, and reports each load that lands on a target or a mapped slot. A string the compiler folded into immediate compares has no data address and cannot be cross-referenced this way. `dispatch` scans the same sections for runs of fixed-stride rows (16 to 48 bytes) that pair a printable key with a pointer to a recovered function start; `--routers` adds functions that load five or more distinct keys sharing one prefix family. Router key lengths come from register-pairing heuristics and can be cut short or run long when string data is packed without separators; the handler-to-string links from `xref` do not depend on those lengths.
+
+Function naming prefers, in order, a surviving symbol (demangled via `rustc-demangle` for Rust and a small Itanium decoder for C++), then a structured metadata record the function references (a static descriptor that pairs a `module::path` string with a `.rs` file path, as emitted by common Rust logging and tracing macros, resolved through `.got` as well as direct loads), then a panic `Location` file stem. Functions that reference none of these keep `fn_0x<va>` names.
 
 When `decompile` or `seed-gpr` runs (`src/ghidra.rs`), `diego` writes its embedded `DiegoHeadless.java` script and invokes Ghidra's `analyzeHeadless` with `-noanalysis` (and `-cspec golang` on Go targets), coordinating heap and CPU reservations through `rea-run` when available on `PATH`. Inside Ghidra, `DisassembleCommand` runs with `enableCodeAnalysis(false)` and an `AddressSet` restricted to the requested `[start_va, end_va - 1]` spans, creates lightweight 1-byte `abi-internal` stubs for direct callees, imports C structs via `CParser`, defines fixed-length `StringDataType` data at string addresses, labels referenced `go.type.*` and `go.itab.*` symbols, and fans decompilation out across `ParallelDecompiler` workers. Cached projects live under `/var/tmp/$USER-diego/projects/` (avoiding dot-prefixed directory names rejected by `GhidraURL`). Because undisassembled functions outside your selected slices are not decoded in the `.gpr` database, use `diego callers` rather than Ghidra xrefs when you need whole-binary incoming caller coverage.
 
