@@ -3,9 +3,10 @@ use clap::{Parser, Subcommand};
 use diego::ghidra::{GhidraJobOptions, run_ghidra_job};
 use diego::xref::resolve_xrefs_for_strings;
 use diego::{
-    Arch, BinaryImage, CallGraph, DispatchKind, FunctionEntry, FunctionIndex, IndexMode,
-    NameOrigin, XrefKind, XrefQuery, detect_dispatch, diff_binaries, extract_rtti, extract_strings,
-    find_xrefs, render_c_structs,
+    Arch, BinaryImage, CallGraph, DisasmSyntax, DispatchKind, FunctionEntry, FunctionIndex,
+    IndexMode, NameOrigin, VtableKind, XrefKind, XrefQuery, detect_dispatch, diff_binaries,
+    disassemble_function, extract_rtti, extract_strings, extract_vtables, find_xrefs,
+    render_c_structs,
 };
 use regex::Regex;
 use serde_json::json;
@@ -20,10 +21,12 @@ Examples:
   diego search ./app 'config.*Load'
   diego callers ./app 'internal/config.Load'
   diego types ./app 'EndpointConfig$' -k struct
+  diego vtables ./app 'FrameDecoder'
   diego strings ./app -f 'internal/config.Validate'
   diego xref ./app 'config file not found'
   diego function-at ./app 0x4a2f10
   diego dispatch ./app -m '^cmd/'
+  diego disasm ./app 'internal/config.Load'
   diego diff ./app-v1 ./app-v2 --decompile-modified
   diego decompile ./app 'internal/config.Load'";
 
@@ -264,6 +267,60 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// List recovered C++ RTTI class vtables and Rust trait-object vtables with slot mappings
+    Vtables {
+        /// Path to target binary
+        #[arg(value_name = "BINARY")]
+        binary: PathBuf,
+        /// Optional regex filter on vtable class name or slot function names
+        #[arg(default_value = "", value_name = "PATTERN")]
+        pattern: String,
+        /// Restrict to one vtable kind (`cpp` or `rust`)
+        #[arg(short = 'k', long)]
+        kind: Option<String>,
+        /// Stop after N vtables (0 = no limit)
+        #[arg(short = 'n', long, default_value_t = 50)]
+        limit: usize,
+        /// Function table source (`auto`, `go`, or `eh-frame`)
+        #[arg(long, value_enum, default_value_t = IndexMode::Auto)]
+        mode: IndexMode,
+        /// Select architecture slice for Universal Mach-O binaries
+        #[arg(long, value_enum)]
+        arch: Option<Arch>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disassemble function(s) natively in milliseconds with callee, GOT, vtable, and string annotations
+    Disasm {
+        /// Path to target binary
+        #[arg(value_name = "BINARY")]
+        binary: PathBuf,
+        /// One or more function names, 0x<va> addresses, or patterns (with -e)
+        #[arg(required = true, value_name = "FUNCTION")]
+        selectors: Vec<String>,
+        /// Interpret FUNCTION selectors as regular expressions
+        #[arg(short = 'e', long)]
+        regex: bool,
+        /// Maximum number of matched functions to disassemble
+        #[arg(short = 'n', long, default_value_t = 5)]
+        limit: usize,
+        /// Maximum instructions to print per function (0 = full function)
+        #[arg(long, default_value_t = 0)]
+        max_insns: usize,
+        /// Assembly syntax on x86_64 (`intel` or `att`)
+        #[arg(long, value_enum, default_value_t = DisasmSyntax::Intel)]
+        syntax: DisasmSyntax,
+        /// Function table source (`auto`, `go`, or `eh-frame`)
+        #[arg(long, value_enum, default_value_t = IndexMode::Auto)]
+        mode: IndexMode,
+        /// Select architecture slice for Universal Mach-O binaries
+        #[arg(long, value_enum)]
+        arch: Option<Arch>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Compare two builds of a binary and list added, removed, and logic-modified functions
     Diff {
         /// Baseline binary path
@@ -452,6 +509,7 @@ fn main() -> Result<()> {
                 "function_count": idx.functions.len(),
                 "named_functions": named_functions,
                 "name_origins": origin_counts,
+                "vtable_count": idx.vtables.len(),
                 "file_count": idx.file_count,
                 "parse_ms": parse_ms,
             });
@@ -774,6 +832,7 @@ fn main() -> Result<()> {
                 for h in &hits {
                     let via = match (h.kind, h.via_va) {
                         (XrefKind::IndirectData, Some(v)) => format!(" via 0x{v:x}"),
+                        (XrefKind::ImmediateCode, _) => " (inline imm)".to_string(),
                         _ => String::new(),
                     };
                     let src = if h.func_source.is_empty() {
@@ -891,6 +950,200 @@ fn main() -> Result<()> {
                         match (&e.handler_name, e.handler_va) {
                             (Some(n), Some(v)) => println!("  {:?} -> {n} (0x{v:x})", e.key),
                             _ => println!("  {:?}", e.key),
+                        }
+                    }
+                }
+            }
+        }
+        Commands::Vtables {
+            binary,
+            pattern,
+            kind,
+            limit,
+            mode,
+            arch,
+            json,
+        } => {
+            let t0 = Instant::now();
+            let img = BinaryImage::open(&binary, arch)?;
+            let idx = FunctionIndex::load(&img, mode)?;
+            let rx = if pattern.is_empty() {
+                None
+            } else {
+                Some(Regex::new(&pattern)?)
+            };
+            let kind_filter: Option<VtableKind> = match kind.as_deref() {
+                None => None,
+                Some("cpp" | "c++" | "cpp_rtti") => Some(VtableKind::CppRtti),
+                Some("rust" | "rust_trait") => Some(VtableKind::RustTrait),
+                Some(other) => bail!("unknown --kind {other:?} (expected `cpp` or `rust`)"),
+            };
+
+            let mut vtables: Vec<_> = extract_vtables(&img, &idx)
+                .into_iter()
+                .filter(|vt| {
+                    let k_ok = kind_filter.map(|k| vt.kind == k).unwrap_or(true);
+                    let p_ok = rx
+                        .as_ref()
+                        .map(|r| {
+                            r.is_match(&vt.name)
+                                || vt.slots.iter().any(|s| r.is_match(&s.target_name))
+                        })
+                        .unwrap_or(true);
+                    k_ok && p_ok
+                })
+                .collect();
+            let total_matched = vtables.len();
+            if limit > 0 && vtables.len() > limit {
+                vtables.truncate(limit);
+            }
+            let ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+
+            if json {
+                let rows: Vec<_> = vtables
+                    .iter()
+                    .map(|vt| {
+                        let slots: Vec<_> = vt
+                            .slots
+                            .iter()
+                            .map(|s| {
+                                json!({
+                                    "index": s.index,
+                                    "offset": format!("+0x{:02x}", s.offset),
+                                    "role": s.role,
+                                    "target_va": format!("0x{:x}", s.target_va),
+                                    "target_name": s.target_name,
+                                })
+                            })
+                            .collect();
+                        json!({
+                            "kind": vt.kind,
+                            "va": format!("0x{:x}", vt.va),
+                            "name": vt.name,
+                            "size_bytes": vt.size_bytes,
+                            "align_bytes": vt.align_bytes,
+                            "slot_count": slots.len(),
+                            "slots": slots,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "vtable_ms": ms,
+                        "total_matched": total_matched,
+                        "count": rows.len(),
+                        "vtables": rows,
+                    }))?
+                );
+            } else {
+                println!(
+                    "# recovered {total_matched} matching vtables in {ms} ms (showing {})",
+                    vtables.len()
+                );
+                for vt in &vtables {
+                    let ktag = match vt.kind {
+                        VtableKind::CppRtti => "cpp_rtti",
+                        VtableKind::RustTrait => "rust_trait",
+                    };
+                    let layout = match (vt.size_bytes, vt.align_bytes) {
+                        (Some(sz), Some(al)) => format!(" size={sz}B align={al}B"),
+                        _ => String::new(),
+                    };
+                    println!(
+                        "[{ktag}] {} @ 0x{:x}{layout} ({} slots)",
+                        vt.name,
+                        vt.va,
+                        vt.slots.len()
+                    );
+                    for s in &vt.slots {
+                        println!(
+                            "  +0x{:02x} {:14} -> {} (0x{:x})",
+                            s.offset, s.role, s.target_name, s.target_va
+                        );
+                    }
+                }
+            }
+        }
+        Commands::Disasm {
+            binary,
+            selectors,
+            regex,
+            limit,
+            max_insns,
+            syntax,
+            mode,
+            arch,
+            json,
+        } => {
+            let t0 = Instant::now();
+            let img = BinaryImage::open(&binary, arch)?;
+            let idx = FunctionIndex::load(&img, mode)?;
+            let targets = idx.select(&selectors, regex, limit)?;
+            if targets.is_empty() {
+                bail!("no functions matched {:?}", selectors);
+            }
+            let mut results = Vec::with_capacity(targets.len());
+            for f in &targets {
+                results.push(disassemble_function(&img, &idx, f, syntax, max_insns)?);
+            }
+            let ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+
+            if json {
+                let funcs: Vec<_> = results
+                    .iter()
+                    .map(|df| {
+                        let lines: Vec<_> = df
+                            .lines
+                            .iter()
+                            .map(|l| {
+                                json!({
+                                    "va": format!("0x{:x}", l.va),
+                                    "bytes": l.bytes_hex,
+                                    "text": l.text,
+                                    "comment": l.comment,
+                                })
+                            })
+                            .collect();
+                        json!({
+                            "name": df.name,
+                            "start_va": format!("0x{:x}", df.start_va),
+                            "end_va": format!("0x{:x}", df.end_va),
+                            "source": df.source,
+                            "instruction_count": lines.len(),
+                            "instructions": lines,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "disasm_ms": ms,
+                        "functions": funcs,
+                    }))?
+                );
+            } else {
+                for (fi, df) in results.iter().enumerate() {
+                    if fi > 0 {
+                        println!();
+                    }
+                    let src = if df.source.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", df.source)
+                    };
+                    println!(
+                        "; === {} [0x{:x}..0x{:x}]{src} ({} insns, {ms} ms) ===",
+                        df.name,
+                        df.start_va,
+                        df.end_va,
+                        df.lines.len()
+                    );
+                    for l in &df.lines {
+                        if let Some(ref c) = l.comment {
+                            println!("  0x{:x}: {:20} {:38} ; {c}", l.va, l.bytes_hex, l.text);
+                        } else {
+                            println!("  0x{:x}: {:20} {}", l.va, l.bytes_hex, l.text);
                         }
                     }
                 }

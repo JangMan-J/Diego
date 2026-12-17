@@ -1,6 +1,7 @@
 use crate::image::{BinaryImage, read_cstr, read_le_i32, read_le_i64, read_le_u16, read_le_u32, read_le_u64};
 use crate::names::{
-    MULTI_REFERRER, collect_data_names, note_referrer, propagate_names, sanitize_ident,
+    MULTI_REFERRER, collect_data_names, finalize_vtables, note_referrer, propagate_names,
+    sanitize_ident,
 };
 use crate::{Arch, FunctionEntry, FunctionIndex, IndexKind, NameOrigin};
 use anyhow::{Result, bail};
@@ -179,6 +180,7 @@ pub fn load_ehframe_index(img: &BinaryImage) -> Result<FunctionIndex> {
         .unzip();
 
     propagate_names(&mut functions, &referrers, &thunk_targets);
+    let vtables = finalize_vtables(&data_names, &functions);
 
     let file_count = recovered_files.len();
 
@@ -197,6 +199,7 @@ pub fn load_ehframe_index(img: &BinaryImage) -> Result<FunctionIndex> {
         text_end,
         file_count,
         toolchain: crate::ToolchainInfo::default(),
+        vtables,
         recovered_files,
         functions,
     })

@@ -3,10 +3,46 @@
 //! and call-graph propagation to thunks and exclusive callees.
 
 use crate::image::{BinaryImage, read_le_u64};
-use crate::{BinaryFormat, FunctionEntry, NameOrigin};
+use crate::{BinaryFormat, FunctionEntry, FunctionIndex, NameOrigin};
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VtableKind {
+    CppRtti,
+    RustTrait,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VtableSlot {
+    pub index: usize,
+    pub offset: u64,
+    pub role: String,
+    pub target_va: u64,
+    pub target_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VtableInfo {
+    pub kind: VtableKind,
+    pub va: u64,
+    pub name: String,
+    pub size_bytes: Option<u64>,
+    pub align_bytes: Option<u64>,
+    pub slots: Vec<VtableSlot>,
+}
+
+pub fn extract_vtables(img: &BinaryImage, idx: &FunctionIndex) -> Vec<VtableInfo> {
+    if !idx.vtables.is_empty() {
+        return idx.vtables.clone();
+    }
+    let starts: Vec<u64> = idx.functions.iter().map(|f| f.start_va).collect();
+    let dn = collect_data_names(img, &starts);
+    finalize_vtables(&dn, &idx.functions)
+}
 
 /// `referrers` slot value for a function referenced from more than one place (or from data).
 pub(crate) const MULTI_REFERRER: u32 = u32::MAX;
@@ -41,6 +77,10 @@ pub(crate) struct DataNames {
     pub hints: HashMap<u64, (NameOrigin, String)>,
     /// Function start VAs whose address is stored in data (vtables, tables, `.got`, callbacks).
     pub data_referenced: HashSet<u64>,
+    /// `(address_point_va, class_name, slot_fn_vas)`
+    pub raw_cpp_vtables: Vec<(u64, String, Vec<u64>)>,
+    /// `(vtable_va, drop_fn_va, size_bytes, align_bytes, method_fn_vas)`
+    pub raw_rust_vtables: Vec<(u64, u64, u64, u64, Vec<u64>)>,
 }
 
 /// One non-executable range viewed as 8-aligned pointer-sized words. Ranges with relocations
@@ -251,8 +291,8 @@ pub(crate) fn collect_data_names(img: &BinaryImage, starts: &[u64]) -> DataNames
 
     // 3. Rust trait-object vtables: `{ drop_in_place | null, size, align, method... }`.
     // A header cannot start inside a method run: method words are pointers, sizes are not.
-    // (vtable va, drop, methods, range index, first word, end word)
-    let rust_vtables: Vec<(u64, u64, Vec<u64>, usize, usize, usize)> = blocks
+    // (vtable va, drop, size, align, methods, range index, first word, end word)
+    let rust_vtables: Vec<(u64, u64, u64, u64, Vec<u64>, usize, usize, usize)> = blocks
         .par_iter()
         .flat_map_iter(|&(r, s, e)| {
             let wr = &ranges[r];
@@ -274,6 +314,8 @@ pub(crate) fn collect_data_names(img: &BinaryImage, starts: &[u64]) -> DataNames
             while k < e && k + 3 < n {
                 let drop = wr.w(k);
                 if header_at(k) && !covers(&cpp_covered[r], k) {
+                    let size = wr.w(k + 1);
+                    let align = wr.w(k + 2);
                     // Methods run until a non-function word or the header of an adjacent vtable.
                     let mut methods: Vec<u64> = Vec::new();
                     let mut m = k + 3;
@@ -283,7 +325,7 @@ pub(crate) fn collect_data_names(img: &BinaryImage, starts: &[u64]) -> DataNames
                     }
                     if !methods.is_empty() && (drop != 0 || methods.len() >= 2) {
                         let next = k + 3 + methods.len();
-                        out.push((wr.va(k), drop, methods, r, k, next));
+                        out.push((wr.va(k), drop, size, align, methods, r, k, next));
                         k = next;
                         continue;
                     }
@@ -301,7 +343,7 @@ pub(crate) fn collect_data_names(img: &BinaryImage, starts: &[u64]) -> DataNames
         claimed[v.3].push((v.4, v.5));
     }
     for v in &rust_vtables {
-        claimed[v.3].push((v.4, v.5));
+        claimed[v.5].push((v.6, v.7));
     }
     for c in &mut claimed {
         c.sort_unstable();
@@ -323,7 +365,7 @@ pub(crate) fn collect_data_names(img: &BinaryImage, starts: &[u64]) -> DataNames
     // Rust vtables (lowest precedence among data names): first vtable by VA wins.
     let mut rust_sorted = rust_vtables;
     rust_sorted.sort_unstable_by_key(|v| v.0);
-    for (vt_va, drop, methods, ..) in &rust_sorted {
+    for (vt_va, drop, _sz, _al, methods, ..) in &rust_sorted {
         if *drop != 0 {
             hints
                 .entry(*drop)
@@ -368,10 +410,99 @@ pub(crate) fn collect_data_names(img: &BinaryImage, starts: &[u64]) -> DataNames
         }
     }
 
+    let raw_cpp_vtables = cpp_sorted
+        .into_iter()
+        .map(|(va, class, slots, ..)| (va, class, slots))
+        .collect();
+    let raw_rust_vtables = rust_sorted
+        .into_iter()
+        .map(|(va, drop, sz, al, methods, ..)| (va, drop, sz, al, methods))
+        .collect();
+
     DataNames {
         hints,
         data_referenced,
+        raw_cpp_vtables,
+        raw_rust_vtables,
     }
+}
+
+pub(crate) fn finalize_vtables(dn: &DataNames, functions: &[FunctionEntry]) -> Vec<VtableInfo> {
+    let by_va: HashMap<u64, &str> = functions
+        .iter()
+        .map(|f| (f.start_va, f.name.as_str()))
+        .collect();
+
+    let mut out = Vec::with_capacity(dn.raw_cpp_vtables.len() + dn.raw_rust_vtables.len());
+
+    let mut cpp_list: Vec<_> = dn
+        .raw_cpp_vtables
+        .iter()
+        .map(|(va, class, slots)| {
+            let vslots = slots
+                .iter()
+                .enumerate()
+                .map(|(i, &fva)| VtableSlot {
+                    index: i,
+                    offset: (i as u64) * 8,
+                    role: format!("vfn{i}"),
+                    target_va: fva,
+                    target_name: by_va
+                        .get(&fva)
+                        .map(|&s| s.to_string())
+                        .unwrap_or_else(|| format!("0x{fva:x}")),
+                })
+                .collect();
+            VtableInfo {
+                kind: VtableKind::CppRtti,
+                va: *va,
+                name: class.clone(),
+                size_bytes: None,
+                align_bytes: None,
+                slots: vslots,
+            }
+        })
+        .collect();
+    cpp_list.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.va.cmp(&b.va)));
+    out.extend(cpp_list);
+
+    for &(va, drop, sz, al, ref methods) in &dn.raw_rust_vtables {
+        let mut vslots = Vec::with_capacity(methods.len() + usize::from(drop != 0));
+        if drop != 0 {
+            vslots.push(VtableSlot {
+                index: 0,
+                offset: 0,
+                role: "drop_in_place".to_string(),
+                target_va: drop,
+                target_name: by_va
+                    .get(&drop)
+                    .map(|&s| s.to_string())
+                    .unwrap_or_else(|| format!("0x{drop:x}")),
+            });
+        }
+        for (m, &fva) in methods.iter().enumerate() {
+            vslots.push(VtableSlot {
+                index: m,
+                offset: 24 + (m as u64) * 8,
+                role: format!("method{m}"),
+                target_va: fva,
+                target_name: by_va
+                    .get(&fva)
+                    .map(|&s| s.to_string())
+                    .unwrap_or_else(|| format!("0x{fva:x}")),
+            });
+        }
+        out.push(VtableInfo {
+            kind: VtableKind::RustTrait,
+            va,
+            name: format!("rust_vtable_0x{va:x}"),
+            size_bytes: Some(sz),
+            align_bytes: Some(al),
+            slots: vslots,
+        });
+    }
+
+    out
 }
 
 fn read_c_string(img: &BinaryImage, va: u64, max: usize) -> Option<&str> {

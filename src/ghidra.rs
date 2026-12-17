@@ -1,4 +1,5 @@
 use crate::image::{BinaryImage, read_le_i32, read_le_u32};
+use crate::names::{VtableKind, extract_vtables, sanitize_ident};
 use crate::rtti::{extract_rtti, extract_strings, render_c_structs};
 use crate::{Arch, FunctionEntry, FunctionIndex, GoTypeInfo, IndexKind};
 use anyhow::{Context, Result, bail};
@@ -27,6 +28,122 @@ pub struct GhidraJobOptions {
     pub use_flock: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct GhidraEnrichment {
+    pub callees: Vec<FunctionEntry>,
+    pub closure_refs: Vec<FunctionEntry>,
+    pub labels: Vec<(u64, String)>,
+    pub strings: Vec<(u64, usize)>,
+    pub structs_c: String,
+}
+
+pub fn build_ghidra_enrichment(
+    img: &BinaryImage,
+    idx: &FunctionIndex,
+    disasm_targets: &[FunctionEntry],
+    with_rtti: bool,
+) -> GhidraEnrichment {
+    let (callees, closure_refs, got_labels) =
+        discover_local_callees_and_refs(img, idx, disasm_targets);
+    let disasm_set: HashSet<u64> = disasm_targets.iter().map(|f| f.start_va).collect();
+
+    let mut seen_label_vas: HashSet<u64> = HashSet::new();
+    let mut labels: Vec<(u64, String)> = Vec::new();
+    let mut push_label = |va: u64, name: String| {
+        if va != 0 && !disasm_set.contains(&va) && seen_label_vas.insert(va) {
+            labels.push((va, name));
+        }
+    };
+
+    for fn_entry in &closure_refs {
+        push_label(fn_entry.start_va, fn_entry.name.clone());
+    }
+    for (got_va, got_name) in got_labels {
+        push_label(got_va, got_name);
+    }
+
+    let mut strings = Vec::new();
+    if !disasm_targets.is_empty() && disasm_targets.len() <= 2000 {
+        let lits = extract_strings(img, idx, Some(disasm_targets), 4, 2000);
+        for s in lits {
+            strings.push((s.va, s.len));
+        }
+    }
+
+    let mut structs_c = String::new();
+    let ref_data_vas = collect_referenced_data_vas(img, disasm_targets);
+
+    if with_rtti && idx.kind == IndexKind::GoPclntab {
+        if let Ok(rtti) = extract_rtti(img, idx) {
+            for it in &rtti.itabs {
+                if disasm_targets.is_empty() || ref_data_vas.contains(&it.va) {
+                    push_label(
+                        it.va,
+                        format!("go.itab.{},{}", it.concrete_name, it.interface_name),
+                    );
+                }
+            }
+            for t in &rtti.types {
+                if ref_data_vas.contains(&t.va) {
+                    push_label(t.va, format!("go.type.{}", t.name));
+                }
+            }
+            let selected_structs: Vec<GoTypeInfo> =
+                select_relevant_structs(&rtti.types, disasm_targets);
+            if !selected_structs.is_empty() {
+                structs_c = render_c_structs(&selected_structs);
+            }
+        }
+    }
+
+    if with_rtti {
+        let vtables = extract_vtables(img, idx);
+        if !vtables.is_empty() {
+            // Map 1-hop `.got` / pointer slots referenced by `disasm_targets`
+            let mut ref_indirect: HashMap<u64, u64> = HashMap::new();
+            for &dva in &ref_data_vas {
+                if is_non_exec_va(img, dva) {
+                    if let Some(pval) = img.read_u64_relocated(dva) {
+                        ref_indirect.insert(pval, dva);
+                    }
+                }
+            }
+            let include_all = disasm_targets.is_empty() || vtables.len() <= 512;
+            for vt in &vtables {
+                let ztv_va = vt.va.wrapping_sub(16);
+                let direct_hit = ref_data_vas.contains(&vt.va)
+                    || (vt.kind == VtableKind::CppRtti && ref_data_vas.contains(&ztv_va));
+                let got_slot = ref_indirect.get(&vt.va).copied().or_else(|| {
+                    (vt.kind == VtableKind::CppRtti)
+                        .then(|| ref_indirect.get(&ztv_va).copied())
+                        .flatten()
+                });
+                if include_all || direct_hit || got_slot.is_some() {
+                    let vt_label = match vt.kind {
+                        VtableKind::CppRtti => format!("vtable.{}", sanitize_ident(&vt.name)),
+                        VtableKind::RustTrait => format!("vtable.rust_0x{:x}", vt.va),
+                    };
+                    push_label(vt.va, vt_label.clone());
+                    if vt.kind == VtableKind::CppRtti && ref_data_vas.contains(&ztv_va) {
+                        push_label(ztv_va, format!("ztv.{}", sanitize_ident(&vt.name)));
+                    }
+                    if let Some(gva) = got_slot {
+                        push_label(gva, format!("got.{vt_label}"));
+                    }
+                }
+            }
+        }
+    }
+
+    GhidraEnrichment {
+        callees,
+        closure_refs,
+        labels,
+        strings,
+        structs_c,
+    }
+}
+
 pub fn run_ghidra_job(
     img: &BinaryImage,
     idx: &FunctionIndex,
@@ -39,7 +156,7 @@ pub fn run_ghidra_job(
     let _cleanup = TempDirGuard(work_dir.clone());
 
     let script_dir = ensure_headless_script_dir()?;
-    let (callees, closure_refs) = discover_local_callees_and_refs(img, idx, disasm_targets);
+    let enrichment = build_ghidra_enrichment(img, idx, disasm_targets, opts.with_rtti);
     let disasm_set: HashSet<u64> = disasm_targets.iter().map(|f| f.start_va).collect();
 
     let funcs_tsv = work_dir.join("functions.tsv");
@@ -70,62 +187,33 @@ pub fn run_ghidra_job(
                 }
             }
         } else {
-            for fn_entry in &callees {
+            for fn_entry in &enrichment.callees {
                 writeln!(f, "0x{:x}\t{}", fn_entry.start_va, fn_entry.name)?;
             }
         }
     }
 
-    let mut label_entries: Vec<(u64, String)> = Vec::new();
+    let mut label_entries = enrichment.labels;
     if opts.all_labels {
+        let mut seen: HashSet<u64> = label_entries.iter().map(|&(va, _)| va).collect();
         for fn_entry in &idx.functions {
-            if !disasm_set.contains(&fn_entry.start_va) {
+            if !disasm_set.contains(&fn_entry.start_va) && seen.insert(fn_entry.start_va) {
                 label_entries.push((fn_entry.start_va, fn_entry.name.clone()));
             }
         }
-    } else {
-        for fn_entry in &closure_refs {
-            label_entries.push((fn_entry.start_va, fn_entry.name.clone()));
+    }
+
+    let has_strings = !enrichment.strings.is_empty();
+    if has_strings {
+        let mut sf = fs::File::create(&strings_tsv)?;
+        for &(va, len) in &enrichment.strings {
+            writeln!(sf, "0x{va:x}\t{len}")?;
         }
     }
 
-    // Scoped string & RTTI enrichment
-    let mut has_strings = false;
-    let mut has_structs = false;
-    if !disasm_targets.is_empty() && disasm_targets.len() <= 2000 {
-        let lits = extract_strings(img, idx, Some(disasm_targets), 4, 2000);
-        if !lits.is_empty() {
-            let mut sf = fs::File::create(&strings_tsv)?;
-            for s in &lits {
-                writeln!(sf, "0x{:x}\t{}", s.va, s.len)?;
-            }
-            has_strings = true;
-        }
-    }
-
-    if opts.with_rtti && idx.kind == IndexKind::GoPclntab {
-        if let Ok(rtti) = extract_rtti(img, idx) {
-            let ref_data_vas = collect_referenced_data_vas(img, disasm_targets);
-            for it in &rtti.itabs {
-                if disasm_targets.is_empty() || ref_data_vas.contains(&it.va) {
-                    label_entries.push((
-                        it.va,
-                        format!("go.itab.{},{}", it.concrete_name, it.interface_name),
-                    ));
-                }
-            }
-            for t in &rtti.types {
-                if ref_data_vas.contains(&t.va) {
-                    label_entries.push((t.va, format!("go.type.{}", t.name)));
-                }
-            }
-            let selected_structs: Vec<GoTypeInfo> = select_relevant_structs(&rtti.types, disasm_targets);
-            if !selected_structs.is_empty() {
-                let c_text = render_c_structs(&selected_structs);
-                fs::write(&structs_h, c_text)?;
-                has_structs = true;
-            }
-        }
+    let has_structs = !enrichment.structs_c.is_empty();
+    if has_structs {
+        fs::write(&structs_h, &enrichment.structs_c)?;
     }
 
     if !label_entries.is_empty() {
@@ -139,7 +227,7 @@ pub fn run_ghidra_job(
     let spec = json!({
         "min_load_vaddr": format!("0x{:x}", idx.min_load_vaddr),
         "functions_tsv": if disasm_targets.is_empty() { "" } else { funcs_tsv.to_str().unwrap() },
-        "stubs_tsv": if !opts.all_stubs && callees.is_empty() { "" } else { stubs_tsv.to_str().unwrap() },
+        "stubs_tsv": if !opts.all_stubs && enrichment.callees.is_empty() { "" } else { stubs_tsv.to_str().unwrap() },
         "labels_tsv": if label_entries.is_empty() { "" } else { labels_tsv.to_str().unwrap() },
         "strings_tsv": if has_strings { strings_tsv.to_str().unwrap() } else { "" },
         "structs_c_path": if has_structs { structs_h.to_str().unwrap() } else { "" },
@@ -335,16 +423,29 @@ fn select_relevant_structs(all_types: &[GoTypeInfo], targets: &[FunctionEntry]) 
         .collect()
 }
 
+fn is_non_exec_va(img: &BinaryImage, va: u64) -> bool {
+    if !img.sections.is_empty() {
+        img.sections.iter().any(|s| {
+            !s.executable && s.vaddr != 0 && va >= s.vaddr && va + 8 <= s.vaddr + s.size as u64
+        })
+    } else {
+        img.segments
+            .iter()
+            .any(|s| !s.executable && va >= s.vaddr && va + 8 <= s.vaddr + s.filesz as u64)
+    }
+}
+
 fn discover_local_callees_and_refs(
     img: &BinaryImage,
     idx: &FunctionIndex,
     targets: &[FunctionEntry],
-) -> (Vec<FunctionEntry>, Vec<FunctionEntry>) {
+) -> (Vec<FunctionEntry>, Vec<FunctionEntry>, Vec<(u64, String)>) {
     let by_entry: HashMap<u64, &FunctionEntry> =
         idx.functions.iter().map(|f| (f.start_va, f)).collect();
     let target_set: HashSet<u64> = targets.iter().map(|f| f.start_va).collect();
     let mut callees: HashMap<u64, FunctionEntry> = HashMap::new();
     let mut refs: HashMap<u64, FunctionEntry> = HashMap::new();
+    let mut got_labels: HashMap<u64, String> = HashMap::new();
 
     for fn_entry in targets {
         let Some(code) = img.slice_at_va(fn_entry.start_va, fn_entry.size() as usize) else {
@@ -363,40 +464,102 @@ fn discover_local_callees_and_refs(
                             callees.entry(dest).or_insert_with(|| hit.clone());
                         }
                     }
+                } else if op == 0xff && i + 6 <= n && (code[i + 1] == 0x15 || code[i + 1] == 0x25)
+                {
+                    let disp = read_le_i32(code, i + 2) as i64;
+                    let got_va = (base_va + i as u64 + 6).wrapping_add(disp as u64);
+                    if is_non_exec_va(img, got_va) {
+                        if let Some(dest) = img.read_u64_relocated(got_va) {
+                            if let Some(&hit) = by_entry.get(&dest) {
+                                got_labels
+                                    .entry(got_va)
+                                    .or_insert_with(|| format!("got.{}", sanitize_ident(&hit.name)));
+                                if !target_set.contains(&dest) {
+                                    callees.entry(dest).or_insert_with(|| hit.clone());
+                                }
+                            }
+                        }
+                    }
                 } else if (op == 0x48 || op == 0x4c)
                     && i + 7 <= n
-                    && code[i + 1] == 0x8d
+                    && (code[i + 1] == 0x8d || code[i + 1] == 0x8b)
                     && (code[i + 2] & 0xc7) == 0x05
                 {
                     let disp = read_le_i32(code, i + 3) as i64;
-                    let dest = (base_va + i as u64 + 7).wrapping_add(disp as u64);
-                    if !target_set.contains(&dest) {
-                        if let Some(&hit) = by_entry.get(&dest) {
-                            refs.entry(dest).or_insert_with(|| hit.clone());
+                    let addr = (base_va + i as u64 + 7).wrapping_add(disp as u64);
+                    if code[i + 1] == 0x8d {
+                        if !target_set.contains(&addr) {
+                            if let Some(&hit) = by_entry.get(&addr) {
+                                refs.entry(addr).or_insert_with(|| hit.clone());
+                            }
+                        }
+                    } else if is_non_exec_va(img, addr) {
+                        if let Some(dest) = img.read_u64_relocated(addr) {
+                            if let Some(&hit) = by_entry.get(&dest) {
+                                got_labels
+                                    .entry(addr)
+                                    .or_insert_with(|| format!("got.{}", sanitize_ident(&hit.name)));
+                                if !target_set.contains(&dest) {
+                                    refs.entry(dest).or_insert_with(|| hit.clone());
+                                }
+                            }
                         }
                     }
                 }
             }
         } else if img.arch == Arch::Aarch64 {
+            let mut adrp_regs = [0u64; 32];
             for i in (0..code.len().saturating_sub(3)).step_by(4) {
                 let insn = read_le_u32(code, i);
+                let pc = base_va + i as u64;
                 let top6 = insn >> 26;
                 if top6 == 0b000101 || top6 == 0b100101 {
                     let mut imm26 = (insn & 0x03ff_ffff) as i64;
                     if (imm26 & (1 << 25)) != 0 {
                         imm26 -= 1 << 26;
                     }
-                    let dest = (base_va + i as u64).wrapping_add((imm26 << 2) as u64);
+                    let dest = pc.wrapping_add((imm26 << 2) as u64);
                     if !target_set.contains(&dest) {
                         if let Some(&hit) = by_entry.get(&dest) {
                             callees.entry(dest).or_insert_with(|| hit.clone());
+                        }
+                    }
+                } else if (insn & 0x9f00_0000) == 0x9000_0000 {
+                    let rd = (insn & 0x1f) as usize;
+                    let immlo = ((insn >> 29) & 0x3) as i64;
+                    let immhi = (((insn >> 5) & 0x7ffff) as i64) << 2;
+                    let mut imm = immhi | immlo;
+                    if (imm & (1 << 20)) != 0 {
+                        imm -= 1 << 21;
+                    }
+                    adrp_regs[rd] = (pc & !0xfff).wrapping_add((imm << 12) as u64);
+                } else if (insn & 0xffc0_0000) == 0xf940_0000 {
+                    let rn = ((insn >> 5) & 0x1f) as usize;
+                    let imm12 = ((insn >> 10) & 0xfff) as u64;
+                    if adrp_regs[rn] != 0 {
+                        let got_va = adrp_regs[rn].wrapping_add(imm12 << 3);
+                        if is_non_exec_va(img, got_va) {
+                            if let Some(dest) = img.read_u64_relocated(got_va) {
+                                if let Some(&hit) = by_entry.get(&dest) {
+                                    got_labels
+                                        .entry(got_va)
+                                        .or_insert_with(|| format!("got.{}", sanitize_ident(&hit.name)));
+                                    if !target_set.contains(&dest) {
+                                        refs.entry(dest).or_insert_with(|| hit.clone());
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
     }
-    (callees.into_values().collect(), refs.into_values().collect())
+    (
+        callees.into_values().collect(),
+        refs.into_values().collect(),
+        got_labels.into_iter().collect(),
+    )
 }
 
 fn ensure_headless_script_dir() -> Result<PathBuf> {

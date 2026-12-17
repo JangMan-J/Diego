@@ -1,5 +1,6 @@
 pub mod callgraph;
 pub mod diff;
+pub mod disasm;
 pub mod ehframe;
 pub mod ghidra;
 pub mod image;
@@ -10,7 +11,10 @@ pub mod toolchain;
 pub mod xref;
 
 pub use diff::diff_binaries;
+pub use disasm::{DisasmFunction, DisasmLine, DisasmSyntax, disassemble_function};
+pub use ghidra::{GhidraEnrichment, build_ghidra_enrichment};
 pub use image::{BinaryImage, MappedSegment, SectionInfo};
+pub use names::{VtableInfo, VtableKind, VtableSlot, extract_vtables};
 pub use rtti::{extract_rtti, extract_strings, render_c_structs};
 pub use toolchain::{ToolchainInfo, detect_toolchain};
 pub use xref::{
@@ -104,6 +108,8 @@ pub struct FunctionIndex {
     pub text_end: u64,
     pub file_count: usize,
     pub toolchain: ToolchainInfo,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vtables: Vec<VtableInfo>,
     #[serde(skip)]
     pub(crate) recovered_files: Vec<String>,
     pub functions: Vec<FunctionEntry>,
@@ -143,17 +149,7 @@ impl FunctionIndex {
         use_regex: bool,
         limit: usize,
     ) -> Result<Vec<FunctionEntry>> {
-        let by_va: HashMap<u64, usize> = self
-            .functions
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (f.start_va, i))
-            .collect();
-        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (i, f) in self.functions.iter().enumerate() {
-            by_name.entry(f.name.as_str()).or_default().push(i);
-        }
-
+        let mut by_name: Option<HashMap<&str, Vec<usize>>> = None;
         let mut seen = HashSet::new();
         let mut out = Vec::new();
 
@@ -161,13 +157,6 @@ impl FunctionIndex {
             if !use_regex {
                 if let Some(hex_str) = sel.strip_prefix("0x").or_else(|| sel.strip_prefix("0X")) {
                     if let Ok(va) = u64::from_str_radix(hex_str, 16) {
-                        if let Some(&i) = by_va.get(&va) {
-                            let f = &self.functions[i];
-                            if seen.insert(f.start_va) {
-                                out.push(f.clone());
-                            }
-                            continue;
-                        }
                         if let Some(f) = self.function_at(va) {
                             if seen.insert(f.start_va) {
                                 out.push(f.clone());
@@ -176,7 +165,15 @@ impl FunctionIndex {
                         }
                     }
                 }
-                if let Some(ixs) = by_name.get(sel.as_str()) {
+                let name_map = by_name.get_or_insert_with(|| {
+                    let mut m: HashMap<&str, Vec<usize>> =
+                        HashMap::with_capacity(self.functions.len());
+                    for (i, f) in self.functions.iter().enumerate() {
+                        m.entry(f.name.as_str()).or_default().push(i);
+                    }
+                    m
+                });
+                if let Some(ixs) = name_map.get(sel.as_str()) {
                     for &i in ixs {
                         let f = &self.functions[i];
                         if seen.insert(f.start_va) {

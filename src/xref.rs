@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 pub enum XrefKind {
     DirectCode,
     IndirectData,
+    ImmediateCode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,10 +80,25 @@ pub fn find_xrefs(
     query: &XrefQuery,
 ) -> Result<Vec<XrefHit>> {
     let direct_targets = collect_direct_targets(img, query)?;
-    if direct_targets.is_empty() {
-        return Ok(Vec::new());
+    let mut hits = if direct_targets.is_empty() {
+        Vec::new()
+    } else {
+        resolve_xrefs_to_targets(img, idx, &direct_targets, 0)
+    };
+
+    if !query.use_regex
+        && query.exact_va.is_none()
+        && (4..=16).contains(&query.pattern.len())
+    {
+        hits.extend(find_immediate_string_xrefs(img, idx, &query.pattern));
     }
-    Ok(resolve_xrefs_to_targets(img, idx, &direct_targets, query.limit))
+
+    hits.sort_unstable_by_key(|h| (h.func_start_va, h.site_va, h.target_va, h.via_va));
+    hits.dedup_by_key(|h| (h.func_start_va, h.site_va, h.target_va, h.via_va));
+    if query.limit > 0 && hits.len() > query.limit {
+        hits.truncate(query.limit);
+    }
+    Ok(hits)
 }
 
 /// Resolve referencing functions for an explicit set of string `(va, value)` targets
@@ -428,6 +444,168 @@ fn resolve_xrefs_to_targets(
         hits.truncate(limit);
     }
     hits
+}
+
+/// Scan `.text` function bodies in parallel for compiler-inlined 4..=16 byte ASCII/UTF-8 string
+/// comparisons lowered to integer immediates (`movabs`, `cmp imm32`, `mov imm32`, `MOVZ`+`MOVK`).
+fn find_immediate_string_xrefs(
+    img: &BinaryImage,
+    idx: &FunctionIndex,
+    pattern: &str,
+) -> Vec<XrefHit> {
+    let needle = pattern.as_bytes();
+    idx.functions
+        .par_iter()
+        .enumerate()
+        .flat_map_iter(|(func_idx, f)| {
+            let mut local = Vec::new();
+            let Some(code) = img.slice_at_va(f.start_va, f.size() as usize) else {
+                return local;
+            };
+            if img.arch == Arch::X86_64 {
+                if needle.len() >= 8 {
+                    let head8 = &needle[..8];
+                    let mut p = 0usize;
+                    while let Some(rel) = find_subslice(&code[p..], head8) {
+                        let hit = p + rel;
+                        p = hit + 1;
+                        if hit >= 2
+                            && (0x48..=0x4f).contains(&code[hit - 2])
+                            && (0xb8..=0xbf).contains(&code[hit - 1])
+                        {
+                            let tail_ok = if needle.len() == 8 {
+                                true
+                            } else {
+                                let tail4 = &needle[needle.len() - 4..];
+                                let w0 = hit.saturating_sub(64);
+                                let w1 = (hit + 72).min(code.len());
+                                find_subslice(&code[w0..w1], tail4).is_some()
+                            };
+                            if tail_ok {
+                                let site_va = f.start_va + (hit - 2) as u64;
+                                local.push(XrefHit {
+                                    target_va: site_va,
+                                    target_value: pattern.to_string(),
+                                    via_va: None,
+                                    kind: XrefKind::ImmediateCode,
+                                    site_va,
+                                    func_idx,
+                                    func_start_va: f.start_va,
+                                    func_end_va: f.end_va,
+                                    func_name: f.name.clone(),
+                                    func_source: f.source.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                if local.is_empty() {
+                    let head4 = &needle[..4];
+                    let tail4 = &needle[needle.len() - 4..];
+                    let mut p = 0usize;
+                    while let Some(rel) = find_subslice(&code[p..], head4) {
+                        let hit = p + rel;
+                        p = hit + 1;
+                        let Some(insn_off) = x86_imm32_insn_start(code, hit) else {
+                            continue;
+                        };
+                        let tail_ok = if needle.len() == 4 {
+                            true
+                        } else {
+                            let w0 = hit.saturating_sub(48);
+                            let w1 = (hit + 56).min(code.len());
+                            find_subslice(&code[w0..w1], tail4).is_some()
+                        };
+                        if tail_ok {
+                            let site_va = f.start_va + insn_off as u64;
+                            local.push(XrefHit {
+                                target_va: site_va,
+                                target_value: pattern.to_string(),
+                                via_va: None,
+                                kind: XrefKind::ImmediateCode,
+                                site_va,
+                                func_idx,
+                                func_start_va: f.start_va,
+                                func_end_va: f.end_va,
+                                func_name: f.name.clone(),
+                                func_source: f.source.clone(),
+                            });
+                            break;
+                        }
+                    }
+                }
+            } else if img.arch == Arch::Aarch64 {
+                let mut reg_val = [0u64; 32];
+                let mut reg_pc = [0u64; 32];
+                for i in (0..code.len().saturating_sub(3)).step_by(4) {
+                    let insn = read_le_u32(code, i);
+                    let pc = f.start_va + i as u64;
+                    if (insn & 0x7f80_0000) == 0x5280_0000 {
+                        // MOVZ
+                        let rd = (insn & 0x1f) as usize;
+                        let hw = ((insn >> 21) & 0x3) * 16;
+                        let imm16 = ((insn >> 5) & 0xffff) as u64;
+                        reg_val[rd] = imm16 << hw;
+                        reg_pc[rd] = pc;
+                    } else if (insn & 0x7f80_0000) == 0x7280_0000 {
+                        // MOVK
+                        let rd = (insn & 0x1f) as usize;
+                        let hw = ((insn >> 21) & 0x3) * 16;
+                        let imm16 = ((insn >> 5) & 0xffff) as u64;
+                        reg_val[rd] = (reg_val[rd] & !(0xffffu64 << hw)) | (imm16 << hw);
+                        let matched = if needle.len() == 4 {
+                            (reg_val[rd] as u32).to_le_bytes() == needle
+                        } else if needle.len() >= 8 {
+                            reg_val[rd].to_le_bytes() == needle[..8]
+                        } else {
+                            false
+                        };
+                        if matched {
+                            let site_va = if reg_pc[rd] != 0 { reg_pc[rd] } else { pc };
+                            local.push(XrefHit {
+                                target_va: site_va,
+                                target_value: pattern.to_string(),
+                                via_va: None,
+                                kind: XrefKind::ImmediateCode,
+                                site_va,
+                                func_idx,
+                                func_start_va: f.start_va,
+                                func_end_va: f.end_va,
+                                func_name: f.name.clone(),
+                                func_source: f.source.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            local
+        })
+        .collect()
+}
+
+fn x86_imm32_insn_start(code: &[u8], imm_off: usize) -> Option<usize> {
+    if imm_off >= 1 && (0xb8..=0xbf).contains(&code[imm_off - 1]) {
+        let start = if imm_off >= 2 && (0x40..=0x4f).contains(&code[imm_off - 2]) {
+            imm_off - 2
+        } else {
+            imm_off - 1
+        };
+        return Some(start);
+    }
+    if imm_off >= 1 && matches!(code[imm_off - 1], 0x3d | 0x35 | 0x25 | 0x05 | 0x2d | 0x68) {
+        return Some(imm_off - 1);
+    }
+    for back in [2usize, 3, 4, 6, 7] {
+        if imm_off >= back && matches!(code[imm_off - back], 0x81 | 0xc7 | 0xf7) {
+            let start = if imm_off > back && (0x40..=0x4f).contains(&code[imm_off - back - 1]) {
+                imm_off - back - 1
+            } else {
+                imm_off - back
+            };
+            return Some(start);
+        }
+    }
+    None
 }
 
 fn find_enclosing_table_base(

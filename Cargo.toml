@@ -1,14 +1,15 @@
 [package]
 name = "diego"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
-description = "Multi-format Go pclntab/RTTI & ELF .eh_frame indexer, static xref/call-graph/diff engine, and headless Ghidra decompiler"
+description = "Multi-format Go pclntab/RTTI & ELF .eh_frame indexer, static xref/call-graph/diff/disasm engine, and headless Ghidra decompiler"
 repository = "https://github.com/JangMan-J/GoneIn60ms"
 license = "MIT"
 
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "intel", "gas", "fast_fmt"] }
 memmap2 = "0.9"
 rayon = "1.12"
 regex = "1.13"

@@ -1,6 +1,8 @@
 use diego::{
-    Arch, BinaryFormat, BinaryImage, CallGraph, FunctionIndex, IndexKind, IndexMode, NameOrigin,
-    XrefQuery, detect_dispatch, diff_binaries, extract_rtti, extract_strings, find_xrefs,
+    Arch, BinaryFormat, BinaryImage, CallGraph, DisasmSyntax, FunctionIndex, IndexKind, IndexMode,
+    NameOrigin, VtableKind, XrefKind, XrefQuery, build_ghidra_enrichment, detect_dispatch,
+    diff_binaries, disassemble_function, extract_rtti, extract_strings, extract_vtables,
+    find_xrefs,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -251,6 +253,19 @@ fn run_dyn_stage(stage: &dyn Stage, x: usize) -> usize {
 }
 
 #[inline(never)]
+fn check_folded_magic(raw: &[u8]) -> usize {
+    if raw.len() == 8 {
+        let word = u64::from_le_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]);
+        if word == u64::from_le_bytes(*b"FOLD8KEY") {
+            return 0x777;
+        }
+    }
+    0
+}
+
+#[inline(never)]
 fn outer_driver(n: usize) -> usize {
     inner_worker(n) ^ inner_worker(n + 1)
 }
@@ -260,7 +275,10 @@ fn main() {
     let n = std::env::args().len();
     let st = PipelineStage { bias: n + 5 };
     let dyn_ref: &dyn Stage = std::hint::black_box(&st);
-    let r = outer_driver(n) ^ direct_route_check(&arg0, n) ^ run_dyn_stage(dyn_ref, n);
+    let r = outer_driver(n)
+        ^ direct_route_check(&arg0, n)
+        ^ run_dyn_stage(dyn_ref, n)
+        ^ check_folded_magic(std::hint::black_box(arg0.as_bytes()));
     std::process::exit((r & 0x7f) as i32);
 }
 "#,
@@ -819,4 +837,152 @@ fn stripped_vtable_table_and_propagated_naming() {
         }),
         "expected single-caller propagation (`__sample_rust__callee`) on exclusive_leaf"
     );
+}
+
+#[test]
+fn vtable_inspection_and_ghidra_got_vtable_enrichment() {
+    let fx = fixtures();
+
+    // 1. C++ RTTI vtable extraction + Ghidra vtable label seeding
+    let cpp_img = BinaryImage::open(&fx.cpp_stripped, None).unwrap();
+    let cpp_idx = FunctionIndex::load(&cpp_img, IndexMode::EhFrame).unwrap();
+    let cpp_vtables = extract_vtables(&cpp_img, &cpp_idx);
+    let bin_vt = cpp_vtables
+        .iter()
+        .find(|v| v.kind == VtableKind::CppRtti && v.name == "codec::BinaryFrameDecoder")
+        .expect("expected codec::BinaryFrameDecoder CppRtti vtable");
+    assert!(
+        bin_vt.slots.len() >= 2,
+        "expected virtual method slots on BinaryFrameDecoder, got {:?}",
+        bin_vt.slots
+    );
+
+    let cpp_enrichment = build_ghidra_enrichment(&cpp_img, &cpp_idx, &cpp_idx.functions, true);
+    assert!(
+        cpp_enrichment
+            .labels
+            .iter()
+            .any(|(_, name)| name.contains("vtable.codec_BinaryFrameDecoder")),
+        "expected Ghidra vtable label for BinaryFrameDecoder, got {:?}",
+        cpp_enrichment.labels
+    );
+
+    // 2. Rust trait-object vtable extraction (with concrete layout size & align) + Ghidra enrichment
+    let rs_img = BinaryImage::open(&fx.rust_stripped, None).unwrap();
+    let rs_idx = FunctionIndex::load(&rs_img, IndexMode::EhFrame).unwrap();
+    let rs_vtables = extract_vtables(&rs_img, &rs_idx);
+    assert!(
+        rs_vtables
+            .iter()
+            .any(|v| v.kind == VtableKind::RustTrait && v.size_bytes.is_some() && v.slots.len() >= 2),
+        "expected RustTrait vtable with concrete size/align and >=2 slots, got {:?}",
+        rs_vtables
+    );
+    let rs_enrichment = build_ghidra_enrichment(&rs_img, &rs_idx, &rs_idx.functions, true);
+    assert!(
+        rs_enrichment
+            .labels
+            .iter()
+            .any(|(_, name)| name.starts_with("vtable.") || name.starts_with("got.")),
+        "expected vtable.* or got.* labels in native Rust Ghidra enrichment, got {:?}",
+        rs_enrichment.labels
+    );
+}
+
+#[test]
+fn immediate_folded_short_string_xref() {
+    let fx = fixtures();
+    let rs_img = BinaryImage::open(&fx.rust_stripped, None).unwrap();
+    let rs_idx = FunctionIndex::load(&rs_img, IndexMode::EhFrame).unwrap();
+
+    let hits = find_xrefs(&rs_img, &rs_idx, &XrefQuery::literal("FOLD8KEY"))
+        .expect("find_xrefs FOLD8KEY");
+    assert!(
+        hits.iter().any(|h| h.kind == XrefKind::ImmediateCode),
+        "expected ImmediateCode xref for compiler-inlined 8-byte string FOLD8KEY, got {:?}",
+        hits
+    );
+}
+
+#[test]
+fn annotated_native_disassembly() {
+    let fx = fixtures();
+
+    // 1. Go x86_64 function disassembly with callee + inline string annotations
+    let go_img = BinaryImage::open(&fx.elf_v1, None).unwrap();
+    let go_idx = FunctionIndex::load(&go_img, IndexMode::Go).unwrap();
+    let target = go_idx
+        .functions
+        .iter()
+        .find(|f| f.name == "main.TargetRoutine")
+        .unwrap();
+    let dis = disassemble_function(&go_img, &go_idx, target, DisasmSyntax::Intel, 500)
+        .expect("disassemble Go TargetRoutine");
+    assert!(
+        dis.lines.len() >= 10,
+        "expected decoded x86_64 instructions for TargetRoutine"
+    );
+    assert!(
+        dis.lines.iter().any(|l| {
+            l.comment
+                .as_deref()
+                .map(|c| c.contains("main.UnchangedHelper"))
+                .unwrap_or(false)
+        }),
+        "expected callee annotation for main.UnchangedHelper in disasm, got {:?}",
+        dis.lines
+    );
+    assert!(
+        dis.lines.iter().any(|l| {
+            l.comment
+                .as_deref()
+                .map(|c| c.contains("ENDPOINT_TAG_V1_8831"))
+                .unwrap_or(false)
+        }),
+        "expected inline string literal annotation in disasm, got {:?}",
+        dis.lines
+    );
+
+    // 2. Stripped Rust function disassembly with folded ASCII immediate annotation
+    let rs_img = BinaryImage::open(&fx.rust_stripped, None).unwrap();
+    let rs_idx = FunctionIndex::load(&rs_img, IndexMode::EhFrame).unwrap();
+    let un_img = BinaryImage::open(&fx.rust_unstripped, None).unwrap();
+    let un_idx = FunctionIndex::load(&un_img, IndexMode::EhFrame).unwrap();
+    let folded_fn = un_idx
+        .functions
+        .iter()
+        .find(|f| f.name.contains("check_folded_magic"))
+        .expect("find check_folded_magic");
+    let folded_dis = disassemble_function(&un_img, &un_idx, folded_fn, DisasmSyntax::Intel, 200)
+        .expect("disassemble check_folded_magic");
+    assert!(
+        folded_dis.lines.iter().any(|l| {
+            l.comment
+                .as_deref()
+                .map(|c| c.contains("FOLD8KEY"))
+                .unwrap_or(false)
+        }),
+        "expected folded ASCII immediate comment 'FOLD8KEY' in disasm, got {:?}",
+        folded_dis.lines
+    );
+    // Also verify arm64 Mach-O Go function disassembly works without panicking
+    let arm_img = BinaryImage::open(&fx.macho_arm64, None).unwrap();
+    let arm_idx = FunctionIndex::load(&arm_img, IndexMode::Go).unwrap();
+    let arm_target = arm_idx
+        .functions
+        .iter()
+        .find(|f| f.name == "main.TargetRoutine")
+        .unwrap();
+    let arm_dis = disassemble_function(&arm_img, &arm_idx, arm_target, DisasmSyntax::Intel, 200)
+        .expect("disassemble arm64 TargetRoutine");
+    assert!(
+        arm_dis.lines.len() >= 8 && arm_dis.lines.iter().any(|l| {
+            l.comment
+                .as_deref()
+                .map(|c| c.contains("main.UnchangedHelper"))
+                .unwrap_or(false)
+        }),
+        "expected arm64 disassembly with callee comment"
+    );
+    let _ = rs_idx;
 }

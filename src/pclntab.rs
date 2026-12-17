@@ -138,6 +138,7 @@ pub fn load_go_pclntab(img: &BinaryImage) -> Result<FunctionIndex> {
         text_end,
         file_count: nfiles,
         toolchain: crate::ToolchainInfo::default(),
+        vtables: Vec::new(),
         recovered_files: Vec::new(),
         functions,
     })
