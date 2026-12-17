@@ -76,7 +76,7 @@ pub fn load_ehframe_index(img: &BinaryImage) -> Result<FunctionIndex> {
                 if let Some((range_len, _)) =
                     decode_eh_ptr(eh, next_pos, rec_end, range_enc, 0, 0, 0)
                 {
-                    if init_loc > 0 && range_len > 0 && is_in_exec(img, init_loc) {
+                    if init_loc > 0 && range_len > 0 && img.is_exec_va(init_loc) {
                         raw_spans.push((init_loc, init_loc + range_len));
                     }
                 }
@@ -205,18 +205,6 @@ pub fn load_ehframe_index(img: &BinaryImage) -> Result<FunctionIndex> {
     })
 }
 
-fn is_in_exec(img: &BinaryImage, va: u64) -> bool {
-    img.segments
-        .iter()
-        .any(|s| s.executable && va >= s.vaddr && va < s.vaddr + (s.filesz as u64))
-}
-
-fn is_non_exec_slot(img: &BinaryImage, va: u64) -> bool {
-    img.segments
-        .iter()
-        .any(|s| !s.executable && va >= s.vaddr && va + 8 <= s.vaddr + (s.filesz as u64))
-}
-
 fn scan_referrers_and_thunk(
     img: &BinaryImage,
     start_va: u64,
@@ -262,7 +250,7 @@ fn scan_referrers_and_thunk(
             } else if rem.len() >= 6 && rem[0] == 0xff && rem[1] == 0x25 {
                 let disp = read_le_i32(rem, 2) as i64;
                 let got_va = (pc + 6).wrapping_add(disp as u64);
-                if is_non_exec_slot(img, got_va) {
+                if img.is_data_va(got_va, 8) {
                     img.read_u64_relocated(got_va)
                 } else {
                     None
@@ -292,7 +280,7 @@ fn scan_referrers_and_thunk(
             } else if op == 0xff && i + 6 <= n && (code[i + 1] == 0x15 || code[i + 1] == 0x25) {
                 let disp = read_le_i32(code, i + 2) as i64;
                 let got_va = (site + 6).wrapping_add(disp as u64);
-                if is_non_exec_slot(img, got_va) {
+                if img.is_data_va(got_va, 8) {
                     if let Some(dest) = img.read_u64_relocated(got_va) {
                         if let Some(ci) = lookup(dest) {
                             note_referrer(referrers, ci, caller_idx);
@@ -308,7 +296,7 @@ fn scan_referrers_and_thunk(
                 let target = (site + 7).wrapping_add(disp as u64);
                 let resolved = if code[i + 1] == 0x8d {
                     Some(target)
-                } else if is_non_exec_slot(img, target) {
+                } else if img.is_data_va(target, 8) {
                     img.read_u64_relocated(target)
                 } else {
                     None
@@ -362,7 +350,7 @@ fn scan_referrers_and_thunk(
                 let imm12 = ((insn >> 10) & 0xfff) as u64;
                 if adrp_regs[rn] != 0 {
                     let got_va = adrp_regs[rn].wrapping_add(imm12 << 3);
-                    if is_non_exec_slot(img, got_va) {
+                    if img.is_data_va(got_va, 8) {
                         if let Some(dest) = img.read_u64_relocated(got_va) {
                             if let Some(ci) = lookup(dest) {
                                 note_referrer(referrers, ci, caller_idx);
@@ -604,50 +592,13 @@ pub(crate) fn scan_rust_panic_locations(img: &BinaryImage) -> (HashMap<u64, Stri
 /// Scan mapped non-executable sections in parallel for Rust `core::panic::Location` descriptors,
 /// structured `Metadata`/`Callsite` descriptors (`module_path` + `.rs` `file`), and `.got` aliases.
 fn scan_rust_source_anchors(img: &BinaryImage) -> (HashMap<u64, SourceAnchor>, Vec<String>) {
-    let mut ranges: Vec<(u64, &[u8])> = Vec::new();
-    if !img.sections.is_empty() {
-        for sec in &img.sections {
-            if sec.executable || sec.vaddr == 0 || sec.size < 24 {
-                continue;
-            }
-            if matches!(
-                sec.name.as_str(),
-                ".eh_frame"
-                    | "__eh_frame"
-                    | ".eh_frame_hdr"
-                    | ".gcc_except_table"
-                    | "__gcc_except_tab"
-                    | ".rela.dyn"
-                    | ".rela.plt"
-                    | ".dynsym"
-                    | ".dynstr"
-                    | ".symtab"
-                    | ".strtab"
-            ) {
-                continue;
-            }
-            if let Some(bytes) = img.slice_at_va(sec.vaddr, sec.size) {
-                ranges.push((sec.vaddr, bytes));
-            }
-        }
-    }
-    if ranges.is_empty() {
-        let has_non_exec = img.segments.iter().any(|s| !s.executable && s.filesz >= 24);
-        for seg in &img.segments {
-            if has_non_exec && seg.executable {
-                continue;
-            }
-            if seg.filesz >= 24 {
-                if let Some(bytes) = img.slice_at_va(seg.vaddr, seg.filesz) {
-                    ranges.push((seg.vaddr, bytes));
-                }
-            }
-        }
-    }
-
     const BLOCK: usize = 256 * 1024;
     let mut blocks: Vec<(u64, &[u8], usize, usize)> = Vec::new();
-    for (base_va, bytes) in ranges {
+    for dr in img.data_ranges() {
+        let Some(bytes) = img.range_bytes(dr) else {
+            continue;
+        };
+        let base_va = dr.vaddr;
         let align_pad = (8 - ((base_va as usize) & 7)) & 7;
         if align_pad + 24 > bytes.len() {
             continue;

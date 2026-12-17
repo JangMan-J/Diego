@@ -102,7 +102,7 @@ pub fn build_ghidra_enrichment(
             // Map 1-hop `.got` / pointer slots referenced by `disasm_targets`
             let mut ref_indirect: HashMap<u64, u64> = HashMap::new();
             for &dva in &ref_data_vas {
-                if is_non_exec_va(img, dva) {
+                if img.is_data_va(dva, 8) {
                     if let Some(pval) = img.read_u64_relocated(dva) {
                         ref_indirect.insert(pval, dva);
                     }
@@ -423,18 +423,6 @@ fn select_relevant_structs(all_types: &[GoTypeInfo], targets: &[FunctionEntry]) 
         .collect()
 }
 
-fn is_non_exec_va(img: &BinaryImage, va: u64) -> bool {
-    if !img.sections.is_empty() {
-        img.sections.iter().any(|s| {
-            !s.executable && s.vaddr != 0 && va >= s.vaddr && va + 8 <= s.vaddr + s.size as u64
-        })
-    } else {
-        img.segments
-            .iter()
-            .any(|s| !s.executable && va >= s.vaddr && va + 8 <= s.vaddr + s.filesz as u64)
-    }
-}
-
 fn discover_local_callees_and_refs(
     img: &BinaryImage,
     idx: &FunctionIndex,
@@ -468,7 +456,7 @@ fn discover_local_callees_and_refs(
                 {
                     let disp = read_le_i32(code, i + 2) as i64;
                     let got_va = (base_va + i as u64 + 6).wrapping_add(disp as u64);
-                    if is_non_exec_va(img, got_va) {
+                    if img.is_data_va(got_va, 8) {
                         if let Some(dest) = img.read_u64_relocated(got_va) {
                             if let Some(&hit) = by_entry.get(&dest) {
                                 got_labels
@@ -493,7 +481,7 @@ fn discover_local_callees_and_refs(
                                 refs.entry(addr).or_insert_with(|| hit.clone());
                             }
                         }
-                    } else if is_non_exec_va(img, addr) {
+                    } else if img.is_data_va(addr, 8) {
                         if let Some(dest) = img.read_u64_relocated(addr) {
                             if let Some(&hit) = by_entry.get(&dest) {
                                 got_labels
@@ -538,7 +526,7 @@ fn discover_local_callees_and_refs(
                     let imm12 = ((insn >> 10) & 0xfff) as u64;
                     if adrp_regs[rn] != 0 {
                         let got_va = adrp_regs[rn].wrapping_add(imm12 << 3);
-                        if is_non_exec_va(img, got_va) {
+                        if img.is_data_va(got_va, 8) {
                             if let Some(dest) = img.read_u64_relocated(got_va) {
                                 if let Some(&hit) = by_entry.get(&dest) {
                                     got_labels

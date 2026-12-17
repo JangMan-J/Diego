@@ -120,46 +120,11 @@ pub fn resolve_xrefs_for_strings(
     grouped
 }
 
-pub(crate) fn non_exec_ranges(img: &BinaryImage) -> Vec<(u64, &[u8])> {
-    let mut ranges = Vec::new();
-    if !img.sections.is_empty() {
-        for sec in &img.sections {
-            if sec.executable || sec.vaddr == 0 || sec.size == 0 {
-                continue;
-            }
-            if matches!(
-                sec.name.as_str(),
-                ".eh_frame"
-                    | "__eh_frame"
-                    | ".eh_frame_hdr"
-                    | ".gcc_except_table"
-                    | "__gcc_except_tab"
-                    | ".rela.dyn"
-                    | ".rela.plt"
-                    | ".dynsym"
-                    | ".dynstr"
-                    | ".symtab"
-                    | ".strtab"
-            ) {
-                continue;
-            }
-            if let Some(bytes) = img.slice_at_va(sec.vaddr, sec.size) {
-                ranges.push((sec.vaddr, bytes));
-            }
-        }
-    }
-    if ranges.is_empty() {
-        let has_non_exec = img.segments.iter().any(|s| !s.executable && s.filesz > 0);
-        for seg in &img.segments {
-            if has_non_exec && seg.executable {
-                continue;
-            }
-            if let Some(bytes) = img.slice_at_va(seg.vaddr, seg.filesz) {
-                ranges.push((seg.vaddr, bytes));
-            }
-        }
-    }
-    ranges
+fn data_range_slices(img: &BinaryImage) -> Vec<(u64, &[u8])> {
+    img.data_ranges()
+        .iter()
+        .filter_map(|dr| img.range_bytes(dr).map(|b| (dr.vaddr, b)))
+        .collect()
 }
 
 fn collect_direct_targets(img: &BinaryImage, query: &XrefQuery) -> Result<HashMap<u64, String>> {
@@ -172,7 +137,7 @@ fn collect_direct_targets(img: &BinaryImage, query: &XrefQuery) -> Result<HashMa
         bail!("xref query pattern must not be empty");
     }
 
-    let ranges = non_exec_ranges(img);
+    let ranges = data_range_slices(img);
     if query.use_regex {
         let rx = Regex::new(&query.pattern)?;
         let matches: Vec<(u64, String)> = ranges
@@ -285,7 +250,7 @@ fn resolve_xrefs_to_targets(
     direct_targets: &HashMap<u64, String>,
     limit: usize,
 ) -> Vec<XrefHit> {
-    let ranges = non_exec_ranges(img);
+    let ranges = data_range_slices(img);
 
     // 1. Build 1-hop indirect map: `slot_va -> (root_target_va, via_va)` for data pointers,
     // `&str` / Go string headers, enclosing homogeneous dispatch/struct arrays, and `.got` slots.
@@ -640,7 +605,7 @@ fn looks_like_string_row(img: &BinaryImage, row_va: u64) -> bool {
     let Some(sptr) = img.read_u64_relocated(row_va) else {
         return false;
     };
-    if is_exec_va(img, sptr) {
+    if img.is_exec_va(sptr) {
         return false;
     }
     // Check either fat `(ptr, len)` string header or NUL-terminated C string pointer
@@ -785,7 +750,7 @@ fn detect_data_dispatch_tables(
 ) -> Vec<DispatchGroup> {
     const BLOCK: usize = 64 * 1024;
     let mut blocks: Vec<(u64, &[u8], usize, usize)> = Vec::new();
-    for (base_va, bytes) in non_exec_ranges(img) {
+    for (base_va, bytes) in data_range_slices(img) {
         let align_pad = (8 - ((base_va as usize) & 7)) & 7;
         let mut start = align_pad;
         while start + 16 <= bytes.len() {
@@ -916,7 +881,7 @@ fn try_decode_dispatch_row(
 
     let str_field_va = row_va + str_off as u64;
     let sptr = img.read_u64_relocated(str_field_va)?;
-    if is_exec_va(img, sptr) {
+    if img.is_exec_va(sptr) {
         return None;
     }
 
@@ -1028,19 +993,6 @@ fn is_token_key(s: &str) -> bool {
 #[inline]
 fn is_printable_byte(b: u8) -> bool {
     (0x20..=0x7e).contains(&b)
-}
-
-fn is_exec_va(img: &BinaryImage, va: u64) -> bool {
-    if !img.sections.is_empty() {
-        for sec in &img.sections {
-            if sec.size > 0 && va >= sec.vaddr && va < sec.vaddr + (sec.size as u64) {
-                return sec.executable;
-            }
-        }
-    }
-    img.segments
-        .iter()
-        .any(|s| s.executable && va >= s.vaddr && va < s.vaddr + (s.filesz as u64))
 }
 
 fn preview_string_at(img: &BinaryImage, va: u64, max_chars: usize) -> String {

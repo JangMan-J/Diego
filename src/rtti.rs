@@ -730,44 +730,18 @@ pub fn extract_strings(
     }
 
     // Whole-binary scan of non-code regions for 8-byte aligned `(ptr, len)` string headers
-    if !img.sections.is_empty() {
-        for sec in &img.sections {
-            if sec.executable || sec.size < 16 {
-                continue;
-            }
-            let Some(bytes) = img.slice_at_va(sec.vaddr, sec.size) else {
-                continue;
-            };
-            let mut off = 0usize;
-            while off + 16 <= bytes.len() {
-                let slen = read_le_u64(bytes, off + 8) as usize;
-                if slen >= min_len && slen <= max_len {
-                    let hdr_va = sec.vaddr + off as u64;
-                    if let Some(sptr) = img.read_u64_relocated(hdr_va) {
-                        try_push_string(img, sptr, slen, Some(hdr_va), &mut seen, &mut out);
-                        if max_results > 0 && out.len() >= max_results {
-                            return out;
-                        }
-                    }
-                }
-                off += 8;
-            }
-        }
-        return out;
-    }
-
-    for seg in &img.segments {
-        if seg.executable && seg.writable {
+    for dr in img.data_ranges() {
+        if dr.size < 16 {
             continue;
         }
-        let Some(bytes) = img.slice_at_va(seg.vaddr, seg.filesz) else {
+        let Some(bytes) = img.range_bytes(dr) else {
             continue;
         };
         let mut off = 0usize;
         while off + 16 <= bytes.len() {
             let slen = read_le_u64(bytes, off + 8) as usize;
             if slen >= min_len && slen <= max_len {
-                let hdr_va = seg.vaddr + off as u64;
+                let hdr_va = dr.vaddr + off as u64;
                 if let Some(sptr) = img.read_u64_relocated(hdr_va) {
                     try_push_string(img, sptr, slen, Some(hdr_va), &mut seen, &mut out);
                     if max_results > 0 && out.len() >= max_results {
@@ -821,7 +795,7 @@ fn extract_strings_from_code(
                 let disp = read_le_i32(code, i + 3) as i64;
                 let site_va = base_va + i as u64;
                 let target_va = (site_va + 7).wrapping_add(disp as u64);
-                if !is_exec_addr(img, target_va) {
+                if !img.is_exec_va(target_va) {
                     let slen = img.read_u64_raw(target_va + 8).unwrap_or(0) as usize;
                     if slen >= min_len && slen <= max_len {
                         if let Some(sptr) = img.read_u64_relocated(target_va) {
@@ -915,7 +889,7 @@ fn extract_strings_from_code(
                 if adrp_regs[rn] != 0 {
                     let target = adrp_regs[rn].wrapping_add(imm12 << shift);
                     adrp_regs[rd] = target;
-                    if !is_exec_addr(img, target) {
+                    if !img.is_exec_va(target) {
                         addrs.push((idx, rd as u8, pc, target));
                     }
                 }
@@ -954,16 +928,6 @@ fn extract_strings_from_code(
     }
 }
 
-fn is_exec_addr(img: &BinaryImage, va: u64) -> bool {
-    if !img.sections.is_empty() {
-        return img
-            .sections
-            .iter()
-            .any(|s| s.executable && va >= s.vaddr && va < s.vaddr + (s.size as u64));
-    }
-    false
-}
-
 fn try_push_string(
     img: &BinaryImage,
     va: u64,
@@ -972,7 +936,7 @@ fn try_push_string(
     seen: &mut HashSet<(u64, usize)>,
     out: &mut Vec<GoStringLiteral>,
 ) -> bool {
-    if is_exec_addr(img, va) || seen.contains(&(va, len)) {
+    if img.is_exec_va(va) || seen.contains(&(va, len)) {
         return false;
     }
     let Some(bytes) = img.slice_at_va(va, len) else {

@@ -986,3 +986,102 @@ fn annotated_native_disassembly() {
     );
     let _ = rs_idx;
 }
+
+#[test]
+fn binary_image_region_and_relocated_word_invariants() {
+    let fx = fixtures();
+    let tmp = std::env::temp_dir().join(format!("diego-img-slice-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Merged `R E` PT_LOAD segments (`lld --no-rosegment` layout): every PT_LOAD has PF_X set,
+    // while section headers distinguish `.text` (SHF_EXECINSTR) from `.rodata` / `.data.rel.ro`.
+    let mut merged_bytes = fs::read(&fx.cpp_stripped).unwrap();
+    let e_phoff = u64::from_le_bytes(merged_bytes[32..40].try_into().unwrap()) as usize;
+    let e_phentsize = u16::from_le_bytes(merged_bytes[54..56].try_into().unwrap()) as usize;
+    let e_phnum = u16::from_le_bytes(merged_bytes[56..58].try_into().unwrap()) as usize;
+    for i in 0..e_phnum {
+        let off = e_phoff + i * e_phentsize;
+        let p_type = u32::from_le_bytes(merged_bytes[off..off + 4].try_into().unwrap());
+        if p_type == 1 {
+            let p_flags = u32::from_le_bytes(merged_bytes[off + 4..off + 8].try_into().unwrap());
+            merged_bytes[off + 4..off + 8].copy_from_slice(&(p_flags | 1).to_le_bytes());
+        }
+    }
+    let merged_path = tmp.join("cpp_merged_rx.elf");
+    fs::write(&merged_path, &merged_bytes).unwrap();
+
+    let merged_img = BinaryImage::open(&merged_path, None).unwrap();
+    assert!(
+        merged_img.segments.iter().all(|s| s.executable),
+        "expected all PT_LOAD segments marked executable in merged fixture"
+    );
+    let text_sec = merged_img.section(".text").unwrap();
+    let rodata_sec = merged_img.section(".rodata").unwrap();
+    assert!(merged_img.is_exec_va(text_sec.vaddr));
+    assert!(!merged_img.is_data_va(text_sec.vaddr, 8));
+    assert!(!merged_img.is_exec_va(rodata_sec.vaddr));
+    assert!(merged_img.is_data_va(rodata_sec.vaddr, 4));
+    assert!(merged_img.is_rodata_va(rodata_sec.vaddr));
+    assert!(!merged_img.data_ranges().is_empty());
+
+    // C++ vtable & RelocatedWords recovery works even when all PT_LOADs are PF_X
+    let mut saw_relocated_ptr = false;
+    for dr in merged_img.data_ranges() {
+        if let Some(rw) = merged_img.relocated_words(dr) {
+            for k in 0..rw.len() {
+                if rw.is_ptr(k) {
+                    let expected = merged_img.read_u64_relocated(rw.va(k)).unwrap();
+                    assert_eq!(rw.word(k), expected);
+                    saw_relocated_ptr = true;
+                }
+            }
+        }
+    }
+    assert!(saw_relocated_ptr, "expected relocated pointers via RelocatedWords");
+
+    let merged_idx = FunctionIndex::load(&merged_img, IndexMode::EhFrame).unwrap();
+    assert!(
+        merged_idx
+            .functions
+            .iter()
+            .any(|f| f.origin == NameOrigin::CppVtable && f.name.contains("BinaryFrameDecoder")),
+        "expected CppVtable naming to succeed on merged R-X PT_LOAD image"
+    );
+
+    // 2. Section-stripped ELF (`e_shoff = 0, e_shnum = 0`): falls back to PT_LOAD permissions
+    let ref_go_img = BinaryImage::open(&fx.elf_v1, None).unwrap();
+    let go_text_va = ref_go_img.section(".text").unwrap().vaddr;
+    let go_rodata_va = ref_go_img.section(".rodata").unwrap().vaddr;
+
+    let mut stripped_sh_bytes = fs::read(&fx.elf_v1).unwrap();
+    stripped_sh_bytes[40..48].fill(0);
+    stripped_sh_bytes[60..64].fill(0);
+    let stripped_sh_path = tmp.join("go_no_shdrs.elf");
+    fs::write(&stripped_sh_path, &stripped_sh_bytes).unwrap();
+
+    let shless_img = BinaryImage::open(&stripped_sh_path, None).unwrap();
+    assert!(shless_img.sections.is_empty());
+    assert!(
+        shless_img.is_exec_va(go_text_va),
+        "expected section-stripped .text VA to classify as executable"
+    );
+    assert!(!shless_img.is_data_va(go_text_va, 8));
+    assert!(shless_img.is_data_va(go_rodata_va, 8));
+    assert!(!shless_img.is_exec_va(go_rodata_va));
+
+    let shless_idx = FunctionIndex::load(&shless_img, IndexMode::Go).unwrap();
+    let target_fn = shless_idx
+        .functions
+        .iter()
+        .find(|f| f.name == "main.TargetRoutine")
+        .cloned()
+        .unwrap();
+    let lits = extract_strings(&shless_img, &shless_idx, Some(&[target_fn]), 6, 100);
+    assert!(
+        lits.iter().any(|s| s.value == "ENDPOINT_TAG_V1_8831"),
+        "expected string extraction on section-stripped Go ELF"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

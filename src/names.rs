@@ -2,8 +2,8 @@
 //! Itanium C++ RTTI vtables, Rust trait-object vtables, string-keyed registration tables,
 //! and call-graph propagation to thunks and exclusive callees.
 
-use crate::image::{BinaryImage, read_le_u64};
-use crate::{BinaryFormat, FunctionEntry, FunctionIndex, NameOrigin};
+use crate::image::{BinaryImage, RelocatedWords};
+use crate::{FunctionEntry, FunctionIndex, NameOrigin};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -83,94 +83,6 @@ pub(crate) struct DataNames {
     pub raw_rust_vtables: Vec<(u64, u64, u64, u64, Vec<u64>)>,
 }
 
-/// One non-executable range viewed as 8-aligned pointer-sized words. Ranges with relocations
-/// (position-independent ELF, Mach-O chained fixups) are copied and patched; others are read
-/// in place from the mapping.
-struct WordRange<'a> {
-    img: &'a BinaryImage,
-    base_va: u64,
-    bytes: &'a [u8],
-    patched: Option<(Vec<u64>, Vec<bool>)>,
-}
-
-impl WordRange<'_> {
-    #[inline]
-    fn va(&self, k: usize) -> u64 {
-        self.base_va + (k as u64) * 8
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.bytes.len() / 8
-    }
-
-    #[inline]
-    fn w(&self, k: usize) -> u64 {
-        match &self.patched {
-            Some((words, _)) => words[k],
-            None => read_le_u64(self.bytes, 8 * k),
-        }
-    }
-
-    /// Whether the word holds an address: relocated in a position-independent image, or
-    /// pointing into a mapped segment in a fixed-address image.
-    #[inline]
-    fn is_ptr(&self, k: usize) -> bool {
-        match &self.patched {
-            Some((_, relocated)) => relocated[k],
-            None => !self.img.is_pie && self.img.va_to_offset(self.w(k)).is_some(),
-        }
-    }
-}
-
-fn word_ranges(img: &BinaryImage) -> Vec<WordRange<'_>> {
-    crate::xref::non_exec_ranges(img)
-        .into_iter()
-        .filter_map(|(va, bytes)| {
-            let pad = ((8 - (va & 7)) & 7) as usize;
-            if bytes.len() < pad + 8 {
-                return None;
-            }
-            let base_va = va + pad as u64;
-            let n = (bytes.len() - pad) / 8;
-            let bytes = &bytes[pad..pad + 8 * n];
-            let patched = match img.format {
-                BinaryFormat::Elf64 => {
-                    let relocs = img.relocations_in_range(base_va, base_va + 8 * n as u64);
-                    if relocs.is_empty() {
-                        None
-                    } else {
-                        let mut words: Vec<u64> =
-                            (0..n).into_par_iter().map(|k| read_le_u64(bytes, 8 * k)).collect();
-                        let mut relocated = vec![false; n];
-                        for (slot, val) in relocs {
-                            let off = slot - base_va;
-                            if off % 8 == 0 {
-                                words[(off / 8) as usize] = val;
-                                relocated[(off / 8) as usize] = true;
-                            }
-                        }
-                        Some((words, relocated))
-                    }
-                }
-                BinaryFormat::MachO64 if img.is_pie => {
-                    let words: Vec<u64> = (0..n)
-                        .into_par_iter()
-                        .map(|k| img.read_u64_relocated(base_va + 8 * k as u64).unwrap_or(0))
-                        .collect();
-                    let relocated = (0..n)
-                        .into_par_iter()
-                        .map(|k| read_le_u64(bytes, 8 * k) != words[k])
-                        .collect();
-                    Some((words, relocated))
-                }
-                _ => None,
-            };
-            Some(WordRange { img, base_va, bytes, patched })
-        })
-        .collect()
-}
-
 /// Collect vtable- and table-derived names for the functions starting at `starts` (sorted).
 pub(crate) fn collect_data_names(img: &BinaryImage, starts: &[u64]) -> DataNames {
     if starts.is_empty() {
@@ -179,18 +91,12 @@ pub(crate) fn collect_data_names(img: &BinaryImage, starts: &[u64]) -> DataNames
     let lo = starts[0];
     let hi = *starts.last().unwrap();
     let is_fn = |v: u64| v >= lo && v <= hi && starts.binary_search(&v).is_ok();
-    let ranges = word_ranges(img);
-    let non_exec = |va: u64| {
-        if !img.sections.is_empty() {
-            img.sections.iter().any(|s| {
-                !s.executable && s.vaddr != 0 && va >= s.vaddr && va < s.vaddr + s.size as u64
-            })
-        } else {
-            img.segments
-                .iter()
-                .any(|s| !s.executable && va >= s.vaddr && va < s.vaddr + s.filesz as u64)
-        }
-    };
+    let ranges: Vec<RelocatedWords<'_>> = img
+        .data_ranges()
+        .iter()
+        .filter_map(|r| img.relocated_words(r))
+        .collect();
+    let non_exec = |va: u64| img.is_data_va(va, 1);
 
     // Fixed-size word blocks so large sections (`.rodata`) spread across threads. Structures may
     // start inside a block and run past its end.
@@ -210,12 +116,12 @@ pub(crate) fn collect_data_names(img: &BinaryImage, starts: &[u64]) -> DataNames
         .par_iter()
         .flat_map_iter(|&(r, s, e)| {
             let wr = &ranges[r];
-            (s..e).filter(move |&k| is_fn(wr.w(k))).map(move |k| (r, k))
+            (s..e).filter(move |&k| is_fn(wr.word(k))).map(move |k| (r, k))
         })
         .collect();
     let data_referenced: HashSet<u64> = fn_slots
         .iter()
-        .map(|&(r, k)| ranges[r].w(k))
+        .map(|&(r, k)| ranges[r].word(k))
         .collect();
 
     // 1. Itanium typeinfo objects `{ vptr, const char* mangled_name }` for classes.
@@ -225,8 +131,8 @@ pub(crate) fn collect_data_names(img: &BinaryImage, starts: &[u64]) -> DataNames
             let wr = &ranges[r];
             let mut out = Vec::new();
             for k in s..e.min(wr.len().saturating_sub(1)) {
-                let name_ptr = wr.w(k + 1);
-                let vptr = wr.w(k);
+                let name_ptr = wr.word(k + 1);
+                let vptr = wr.word(k);
                 if name_ptr == 0
                     || !wr.is_ptr(k + 1)
                     || !(vptr <= 64 || (wr.is_ptr(k) && non_exec(vptr)))
@@ -259,13 +165,13 @@ pub(crate) fn collect_data_names(img: &BinaryImage, starts: &[u64]) -> DataNames
                 let wr = &ranges[r];
                 let mut out = Vec::new();
                 for k in s.max(1)..e.min(wr.len().saturating_sub(1)) {
-                    let Some((_, class)) = typeinfo.get(&wr.w(k)) else { continue };
-                    let ott = wr.w(k - 1) as i64;
+                    let Some((_, class)) = typeinfo.get(&wr.word(k)) else { continue };
+                    let ott = wr.word(k - 1) as i64;
                     if !wr.is_ptr(k) || wr.is_ptr(k - 1) || !(-(1i64 << 24)..=0).contains(&ott) {
                         continue;
                     }
                     let slots: Vec<u64> = (k + 1..wr.len())
-                        .map(|j| wr.w(j))
+                        .map(|j| wr.word(j))
                         .take_while(|&w| is_fn(w))
                         .collect();
                     if !slots.is_empty() {
@@ -299,7 +205,7 @@ pub(crate) fn collect_data_names(img: &BinaryImage, starts: &[u64]) -> DataNames
             let n = wr.len();
             let header_at = |k: usize| {
                 k + 3 < n && {
-                    let (drop, size, align) = (wr.w(k), wr.w(k + 1), wr.w(k + 2));
+                    let (drop, size, align) = (wr.word(k), wr.word(k + 1), wr.word(k + 2));
                     (drop == 0 || is_fn(drop))
                         && !wr.is_ptr(k + 1)
                         && !wr.is_ptr(k + 2)
@@ -312,15 +218,15 @@ pub(crate) fn collect_data_names(img: &BinaryImage, starts: &[u64]) -> DataNames
             let mut out = Vec::new();
             let mut k = s;
             while k < e && k + 3 < n {
-                let drop = wr.w(k);
+                let drop = wr.word(k);
                 if header_at(k) && !covers(&cpp_covered[r], k) {
-                    let size = wr.w(k + 1);
-                    let align = wr.w(k + 2);
+                    let size = wr.word(k + 1);
+                    let align = wr.word(k + 2);
                     // Methods run until a non-function word or the header of an adjacent vtable.
                     let mut methods: Vec<u64> = Vec::new();
                     let mut m = k + 3;
-                    while m < n && is_fn(wr.w(m)) && !(m > k + 3 && header_at(m)) {
-                        methods.push(wr.w(m));
+                    while m < n && is_fn(wr.word(m)) && !(m > k + 3 && header_at(m)) {
+                        methods.push(wr.word(m));
                         m += 1;
                     }
                     if !methods.is_empty() && (drop != 0 || methods.len() >= 2) {
@@ -356,7 +262,7 @@ pub(crate) fn collect_data_names(img: &BinaryImage, starts: &[u64]) -> DataNames
                 return None;
             }
             best_table_key(img, &ranges[r], k, &is_fn, &row_ok, &non_exec, &typeinfo_name_ptrs)
-                .map(|key| (ranges[r].w(k), key))
+                .map(|key| (ranges[r].word(k), key))
         })
         .collect();
 
@@ -526,7 +432,7 @@ fn is_key(s: &[u8]) -> bool {
 /// placed before the function wins.
 fn best_table_key(
     img: &BinaryImage,
-    wr: &WordRange,
+    wr: &RelocatedWords<'_>,
     k: usize,
     is_fn: &impl Fn(u64) -> bool,
     row_ok: &impl Fn(usize) -> bool,
@@ -540,12 +446,12 @@ fn best_table_key(
             return None;
         }
         let ki = ki as usize;
-        let ptr = wr.w(ki);
+        let ptr = wr.word(ki);
         if ptr == 0 || !wr.is_ptr(ki) || !non_exec(ptr) || exclude.contains(&ptr) {
             return None;
         }
         if fat {
-            let len = wr.w(ki + 1);
+            let len = wr.word(ki + 1);
             if !(1..=128).contains(&len) || wr.is_ptr(ki + 1) {
                 return None;
             }
@@ -566,7 +472,7 @@ fn best_table_key(
     // (rows, smaller stride, key before fn, smaller |d|, fat) -> key.
     type Score = (usize, std::cmp::Reverse<usize>, bool, std::cmp::Reverse<usize>, bool);
     let mut best: Option<(Score, String)> = None;
-    let fn_row = |j: usize| j < n && is_fn(wr.w(j)) && row_ok(j);
+    let fn_row = |j: usize| j < n && is_fn(wr.word(j)) && row_ok(j);
     for sw in 2usize..=8 {
         let has_neighbor = fn_row(k + sw) || (k >= sw && fn_row(k - sw));
         if !has_neighbor {
@@ -584,12 +490,12 @@ fn best_table_key(
                 let Some((_, key0)) = key_at(k, d, fat) else { continue };
                 let mut rows = 1usize;
                 let mut keys: HashSet<&str> = HashSet::from([key0]);
-                let mut fns: HashSet<u64> = HashSet::from([wr.w(k)]);
+                let mut fns: HashSet<u64> = HashSet::from([wr.word(k)]);
                 let mut j = k + sw;
                 while rows < 4096 && fn_row(j) {
                     let Some((_, kk)) = key_at(j, d, fat) else { break };
                     keys.insert(kk);
-                    fns.insert(wr.w(j));
+                    fns.insert(wr.word(j));
                     rows += 1;
                     j += sw;
                 }
@@ -598,7 +504,7 @@ fn best_table_key(
                     j -= sw;
                     let Some((_, kk)) = key_at(j, d, fat) else { break };
                     keys.insert(kk);
-                    fns.insert(wr.w(j));
+                    fns.insert(wr.word(j));
                     rows += 1;
                 }
                 if rows < 3 || keys.len() < 3 || fns.len() < 2 {

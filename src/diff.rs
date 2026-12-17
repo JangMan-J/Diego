@@ -121,29 +121,6 @@ fn fnv1a_u32(s: &str) -> u32 {
     h
 }
 
-fn lookup_containing<'a>(idx: &'a FunctionIndex, va: u64) -> Option<&'a FunctionEntry> {
-    match idx.functions.binary_search_by_key(&va, |f| f.start_va) {
-        Ok(i) => Some(&idx.functions[i]),
-        Err(0) => None,
-        Err(pos) => {
-            let prev = &idx.functions[pos - 1];
-            (va >= prev.start_va && va < prev.end_va).then_some(prev)
-        }
-    }
-}
-
-fn is_pure_rodata(img: &BinaryImage, va: u64) -> bool {
-    if !img.sections.is_empty() {
-        return img
-            .sections
-            .iter()
-            .any(|s| !s.executable && !s.writable && va >= s.vaddr && va < s.vaddr + (s.size as u64));
-    }
-    img.segments
-        .iter()
-        .any(|s| !s.writable && va >= s.vaddr && va < s.vaddr + (s.filesz as u64))
-}
-
 pub fn normalized_fingerprint(img: &BinaryImage, idx: &FunctionIndex, f: &FunctionEntry) -> [u8; 32] {
     let Some(raw_code) = img.slice_at_va(f.start_va, f.size() as usize) else {
         return [0u8; 32];
@@ -165,8 +142,9 @@ pub fn normalized_fingerprint(img: &BinaryImage, idx: &FunctionIndex, f: &Functi
                 let disp = read_le_i32(&buf, i + 1) as i64;
                 let dest = (f.start_va + i as u64 + 5).wrapping_add(disp as u64);
                 if dest < f.start_va || dest >= f.end_va {
-                    let sym_tag = lookup_containing(idx, dest)
-                        .map(| target| fnv1a_u32(&target.name))
+                    let sym_tag = idx
+                        .function_at(dest)
+                        .map(|target| fnv1a_u32(&target.name))
                         .unwrap_or(0);
                     buf[i + 1..i + 5].copy_from_slice(&sym_tag.to_le_bytes());
                     i += 5;
@@ -197,10 +175,10 @@ pub fn normalized_fingerprint(img: &BinaryImage, idx: &FunctionIndex, f: &Functi
                         let next_ip = f.start_va + (op_pos + 6 + imm_extra) as u64;
                         let dest = next_ip.wrapping_add(disp as u64);
                         if dest < f.start_va || dest >= f.end_va {
-                            let tag = if let Some(target) = lookup_containing(idx, dest) {
+                            let tag = if let Some(target) = idx.function_at(dest) {
                                 fnv1a_u32(&target.name)
                             } else {
-                                if opc == 0x8d && is_pure_rodata(img, dest) {
+                                if opc == 0x8d && img.is_rodata_va(dest) {
                                     if let Some(sample) = img.slice_at_va(dest, 8) {
                                         rodata_side_hash.update(sample);
                                     }
@@ -233,7 +211,8 @@ pub fn normalized_fingerprint(img: &BinaryImage, idx: &FunctionIndex, f: &Functi
                 }
                 let dest = site.wrapping_add((imm26 << 2) as u64);
                 if dest < f.start_va || dest >= f.end_va {
-                    let sym_tag = lookup_containing(idx, dest)
+                    let sym_tag = idx
+                        .function_at(dest)
                         .map(|t| fnv1a_u32(&t.name) & 0x03ff_ffff)
                         .unwrap_or(0);
                     let masked = (insn & 0xfc00_0000) | sym_tag;

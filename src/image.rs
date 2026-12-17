@@ -1,6 +1,7 @@
 use crate::{Arch, BinaryFormat};
 use anyhow::{Context, Result, anyhow, bail};
 use memmap2::Mmap;
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -25,10 +26,10 @@ pub struct DataRange {
 }
 
 pub struct RelocatedWords<'a> {
+    img: &'a BinaryImage,
     base_va: u64,
     bytes: &'a [u8],
     patched: Option<(Vec<u64>, Vec<bool>)>,
-    fixed_ptr_flags: Option<Vec<bool>>,
 }
 
 impl<'a> RelocatedWords<'a> {
@@ -57,12 +58,9 @@ impl<'a> RelocatedWords<'a> {
 
     #[inline]
     pub fn is_ptr(&self, k: usize) -> bool {
-        if let Some((_, rel)) = &self.patched {
-            rel[k]
-        } else if let Some(flags) = &self.fixed_ptr_flags {
-            flags[k]
-        } else {
-            false
+        match &self.patched {
+            Some((_, rel)) => rel[k],
+            None => !self.img.is_pie && self.img.va_to_offset(self.word(k)).is_some(),
         }
     }
 }
@@ -100,6 +98,9 @@ pub struct BinaryImage {
     sections_by_name: HashMap<String, usize>,
     elf_relas: Vec<ElfRelaTable>,
     pub symbols: HashMap<u64, String>,
+    exec_spans: Vec<(u64, u64)>,
+    non_exec_spans: Vec<(u64, u64)>,
+    rodata_spans: Vec<(u64, u64)>,
     data_ranges_buf: Vec<DataRange>,
 }
 
@@ -136,16 +137,19 @@ impl BinaryImage {
         &self.mmap[self.slice_offset..self.slice_offset + self.slice_len]
     }
 
-    pub fn is_exec_va(&self, _va: u64) -> bool {
-        false
+    #[inline]
+    pub fn is_exec_va(&self, va: u64) -> bool {
+        span_contains(&self.exec_spans, va, 1)
     }
 
-    pub fn is_data_va(&self, _va: u64, _min_bytes: usize) -> bool {
-        false
+    #[inline]
+    pub fn is_data_va(&self, va: u64, min_bytes: usize) -> bool {
+        span_contains(&self.non_exec_spans, va, min_bytes.max(1) as u64)
     }
 
-    pub fn is_rodata_va(&self, _va: u64) -> bool {
-        false
+    #[inline]
+    pub fn is_rodata_va(&self, va: u64) -> bool {
+        span_contains(&self.rodata_spans, va, 1)
     }
 
     pub fn data_ranges(&self) -> &[DataRange] {
@@ -161,16 +165,53 @@ impl BinaryImage {
         (end <= d.len()).then(|| &d[range.offset..end])
     }
 
-    pub fn relocated_words<'a>(&'a self, _range: &DataRange) -> Option<RelocatedWords<'a>> {
-        let _ = (
-            &RelocatedWords {
-                base_va: 0,
-                bytes: &[],
-                patched: None,
-                fixed_ptr_flags: None,
-            },
-        );
-        None
+    pub fn relocated_words<'a>(&'a self, range: &DataRange) -> Option<RelocatedWords<'a>> {
+        let raw = self.range_bytes(range)?;
+        let pad = ((8 - (range.vaddr & 7)) & 7) as usize;
+        if raw.len() < pad + 8 {
+            return None;
+        }
+        let base_va = range.vaddr + pad as u64;
+        let n = (raw.len() - pad) / 8;
+        let bytes = &raw[pad..pad + 8 * n];
+        let patched = match self.format {
+            BinaryFormat::Elf64 => {
+                let relocs = self.relocations_in_range(base_va, base_va + 8 * n as u64);
+                if relocs.is_empty() {
+                    None
+                } else {
+                    let mut words: Vec<u64> =
+                        (0..n).into_par_iter().map(|k| read_le_u64(bytes, 8 * k)).collect();
+                    let mut relocated = vec![false; n];
+                    for (slot, val) in relocs {
+                        let off = slot - base_va;
+                        if off % 8 == 0 && ((off / 8) as usize) < n {
+                            words[(off / 8) as usize] = val;
+                            relocated[(off / 8) as usize] = true;
+                        }
+                    }
+                    Some((words, relocated))
+                }
+            }
+            BinaryFormat::MachO64 if self.is_pie => {
+                let words: Vec<u64> = (0..n)
+                    .into_par_iter()
+                    .map(|k| self.read_u64_relocated(base_va + 8 * k as u64).unwrap_or(0))
+                    .collect();
+                let relocated = (0..n)
+                    .into_par_iter()
+                    .map(|k| read_le_u64(bytes, 8 * k) != words[k])
+                    .collect();
+                Some((words, relocated))
+            }
+            _ => None,
+        };
+        Some(RelocatedWords {
+            img: self,
+            base_va,
+            bytes,
+            patched,
+        })
     }
 
     pub fn section(&self, name: &str) -> Option<&SectionInfo> {
@@ -530,6 +571,9 @@ impl BinaryImage {
             }
         }
 
+        let (exec_spans, non_exec_spans, rodata_spans, data_ranges_buf) =
+            build_region_indices(d.len(), &segments, &sections);
+
         Ok(Self {
             path,
             format: BinaryFormat::Elf64,
@@ -544,7 +588,10 @@ impl BinaryImage {
             sections_by_name,
             elf_relas,
             symbols,
-            data_ranges_buf: Vec::new(),
+            exec_spans,
+            non_exec_spans,
+            rodata_spans,
+            data_ranges_buf,
         })
     }
 
@@ -618,13 +665,14 @@ impl BinaryImage {
                     if let Some(stripped) = sectname.strip_prefix("__") {
                         sections_by_name.entry(format!(".{stripped}")).or_insert(idx);
                     }
+                    let is_zerofill = matches!(s_flags & 0xff, 0x1 | 0xc);
                     sections.push(SectionInfo {
                         name: sectname,
                         vaddr: addr,
                         offset,
-                        size,
+                        size: if is_zerofill { 0 } else { size },
                         writable: (initprot & 2) != 0,
-                        executable: (initprot & 4) != 0 || (s_flags & 0x8000_0000) != 0,
+                        executable: (s_flags & 0x8000_0400) != 0,
                     });
                 }
             } else if cmd == 0x2 && cmdsize >= 24 {
@@ -655,6 +703,8 @@ impl BinaryImage {
 
         segments.sort_by_key(|s| s.vaddr);
         let min_load_vaddr = segments.first().map(|s| s.vaddr).unwrap_or(0x1_0000_0000);
+        let (exec_spans, non_exec_spans, rodata_spans, data_ranges_buf) =
+            build_region_indices(d.len(), &segments, &sections);
 
         Ok(Self {
             path,
@@ -670,7 +720,10 @@ impl BinaryImage {
             sections_by_name,
             elf_relas: Vec::new(),
             symbols,
-            data_ranges_buf: Vec::new(),
+            exec_spans,
+            non_exec_spans,
+            rodata_spans,
+            data_ranges_buf,
         })
     }
 
@@ -749,6 +802,8 @@ impl BinaryImage {
             });
         }
         segments.sort_by_key(|s| s.vaddr);
+        let (exec_spans, non_exec_spans, rodata_spans, data_ranges_buf) =
+            build_region_indices(d.len(), &segments, &sections);
 
         Ok(Self {
             path,
@@ -764,9 +819,161 @@ impl BinaryImage {
             sections_by_name,
             elf_relas: Vec::new(),
             symbols: HashMap::new(),
-            data_ranges_buf: Vec::new(),
+            exec_spans,
+            non_exec_spans,
+            rodata_spans,
+            data_ranges_buf,
         })
     }
+}
+
+#[inline]
+fn span_contains(spans: &[(u64, u64)], va: u64, len: u64) -> bool {
+    let Some(end) = va.checked_add(len) else {
+        return false;
+    };
+    let p = spans.partition_point(|&(s, _)| s <= va);
+    p > 0 && end <= spans[p - 1].1
+}
+
+fn coalesce_spans(mut raw: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    raw.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(raw.len());
+    for (s, e) in raw {
+        if e <= s {
+            continue;
+        }
+        if let Some(last) = out.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        out.push((s, e));
+    }
+    out
+}
+
+fn seg_offset_for_va(segments: &[MappedSegment], va: u64, size: usize) -> Option<usize> {
+    for seg in segments {
+        if va >= seg.vaddr && va.saturating_add(size as u64) <= seg.vaddr + seg.filesz as u64 {
+            return Some(seg.offset + (va - seg.vaddr) as usize);
+        }
+    }
+    None
+}
+
+fn is_excluded_metadata_section(name: &str) -> bool {
+    matches!(
+        name,
+        ".eh_frame"
+            | "__eh_frame"
+            | ".eh_frame_hdr"
+            | "__unwind_info"
+            | ".gcc_except_table"
+            | "__gcc_except_tab"
+            | ".rela.dyn"
+            | ".rela.plt"
+            | ".rel.dyn"
+            | ".rel.plt"
+            | ".dynsym"
+            | ".dynstr"
+            | ".symtab"
+            | ".strtab"
+            | ".gnu.hash"
+            | ".hash"
+            | ".gnu.version"
+            | ".gnu.version_r"
+    )
+}
+
+#[allow(clippy::type_complexity)]
+fn build_region_indices(
+    d_len: usize,
+    segments: &[MappedSegment],
+    sections: &[SectionInfo],
+) -> (
+    Vec<(u64, u64)>,
+    Vec<(u64, u64)>,
+    Vec<(u64, u64)>,
+    Vec<DataRange>,
+) {
+    let mut exec_raw = Vec::new();
+    let mut non_exec_raw = Vec::new();
+    let mut rodata_raw = Vec::new();
+    let mut data_ranges = Vec::new();
+
+    let has_mapped_sections = sections
+        .iter()
+        .any(|s| s.vaddr != 0 && s.size > 0 && seg_offset_for_va(segments, s.vaddr, s.size).is_some());
+
+    if has_mapped_sections {
+        for sec in sections {
+            if sec.vaddr == 0 || sec.size == 0 {
+                continue;
+            }
+            let Some(off) = seg_offset_for_va(segments, sec.vaddr, sec.size)
+                .or_else(|| (sec.offset.saturating_add(sec.size) <= d_len).then_some(sec.offset))
+            else {
+                continue;
+            };
+            let span = (sec.vaddr, sec.vaddr + sec.size as u64);
+            if sec.executable {
+                exec_raw.push(span);
+            } else {
+                non_exec_raw.push(span);
+                if !sec.writable {
+                    rodata_raw.push(span);
+                }
+                if !is_excluded_metadata_section(&sec.name) {
+                    data_ranges.push(DataRange {
+                        vaddr: sec.vaddr,
+                        offset: off,
+                        size: sec.size,
+                        writable: sec.writable,
+                    });
+                }
+            }
+        }
+    } else {
+        let has_non_exec_seg = segments.iter().any(|s| !s.executable && s.filesz > 0);
+        for seg in segments {
+            if seg.filesz == 0 || seg.offset.saturating_add(seg.filesz) > d_len {
+                continue;
+            }
+            let span = (seg.vaddr, seg.vaddr + seg.filesz as u64);
+            if seg.executable {
+                exec_raw.push(span);
+                if !has_non_exec_seg {
+                    data_ranges.push(DataRange {
+                        vaddr: seg.vaddr,
+                        offset: seg.offset,
+                        size: seg.filesz,
+                        writable: seg.writable,
+                    });
+                }
+            } else {
+                non_exec_raw.push(span);
+                if !seg.writable {
+                    rodata_raw.push(span);
+                }
+                data_ranges.push(DataRange {
+                    vaddr: seg.vaddr,
+                    offset: seg.offset,
+                    size: seg.filesz,
+                    writable: seg.writable,
+                });
+            }
+        }
+    }
+
+    data_ranges.sort_by_key(|r| r.vaddr);
+    (
+        coalesce_spans(exec_raw),
+        coalesce_spans(non_exec_raw),
+        coalesce_spans(rodata_raw),
+        data_ranges,
+    )
 }
 
 fn select_container_slice(mmap: &[u8], arch_hint: Option<Arch>) -> Result<(usize, usize)> {

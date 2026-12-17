@@ -433,12 +433,6 @@ fn translate_text_off(text_start: u64, sects: &[TextSect], off: u64, is_end: boo
     text_start.wrapping_add(off)
 }
 
-fn is_exec_va(img: &BinaryImage, va: u64) -> bool {
-    img.segments
-        .iter()
-        .any(|s| s.executable && va >= s.vaddr && va < s.vaddr + (s.filesz as u64))
-}
-
 fn read_textsectmap(img: &BinaryImage, md_va: u64, text_va: u64) -> Vec<TextSect> {
     // Locate textsectmap []textsect slice in moduledata (slots 32..54):
     // ptr points to `{ vaddr: 0, end: >0, baseaddr: text_va }` and 1 <= len <= cap <= 64.
@@ -495,13 +489,13 @@ fn resolve_text_bounds(
             if minpc > 0
                 && maxpc > minpc
                 && (maxpc - minpc) == last_entry_off
-                && is_exec_va(img, minpc + first_entry_off)
+                && img.is_exec_va(minpc + first_entry_off)
             {
                 // In moduledata, `text` immediately follows `(minpc, maxpc)`
                 let text_va = words
                     .get(i + 2)
                     .copied()
-                    .filter(|&t| t > 0 && is_exec_va(img, t + first_entry_off))
+                    .filter(|&t| t > 0 && img.is_exec_va(t + first_entry_off))
                     .unwrap_or(minpc);
                 let sects = read_textsectmap(img, md_va, text_va);
                 let end_va = translate_text_off(text_va, &sects, last_entry_off, true);
@@ -513,7 +507,7 @@ fn resolve_text_bounds(
     // 2. Fallback for Go 1.18-1.25 pcHeader.textStart (when non-zero and in executable segment)
     let rel_ts = img.read_u64_relocated(pcheader_va + 24).unwrap_or(0);
     let ts = if rel_ts != 0 { rel_ts } else { pch_text_start };
-    if ts != 0 && is_exec_va(img, ts + first_entry_off) {
+    if ts != 0 && img.is_exec_va(ts + first_entry_off) {
         return Ok((ts, ts + last_entry_off, Vec::new()));
     }
 

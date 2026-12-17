@@ -138,7 +138,7 @@ impl<'a> AnnotCtx<'a> {
                 return Some(format!("&{}", f.name));
             }
         }
-        if !self.is_non_exec(addr) {
+        if !self.img.is_data_va(addr, 1) {
             return None;
         }
         if allow_deref {
@@ -153,7 +153,7 @@ impl<'a> AnnotCtx<'a> {
                 }
                 // Check `(ptr, len)` string header at `addr`
                 if let Some(slen) = self.img.read_u64_raw(addr + 8) {
-                    if (2..=256).contains(&slen) && !self.is_exec(ptr) {
+                    if (2..=256).contains(&slen) && !self.img.is_exec_va(ptr) {
                         if let Some(sb) = self.img.slice_at_va(ptr, slen as usize) {
                             if let Ok(s) = std::str::from_utf8(sb) {
                                 if is_mostly_printable(s) {
@@ -179,26 +179,6 @@ impl<'a> AnnotCtx<'a> {
             }
         }
         None
-    }
-
-    fn is_exec(&self, va: u64) -> bool {
-        self.img
-            .segments
-            .iter()
-            .any(|s| s.executable && va >= s.vaddr && va < s.vaddr + s.filesz as u64)
-    }
-
-    fn is_non_exec(&self, va: u64) -> bool {
-        if !self.img.sections.is_empty() {
-            self.img.sections.iter().any(|s| {
-                !s.executable && s.vaddr != 0 && va >= s.vaddr && va < s.vaddr + s.size as u64
-            })
-        } else {
-            self.img
-                .segments
-                .iter()
-                .any(|s| !s.executable && va >= s.vaddr && va < s.vaddr + s.filesz as u64)
-        }
     }
 }
 
