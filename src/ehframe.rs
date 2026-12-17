@@ -176,6 +176,8 @@ pub fn load_ehframe_index(img: &BinaryImage) -> Result<FunctionIndex> {
                     name,
                     source,
                     origin,
+                    abi: crate::CallingAbi::default(),
+                    no_return: false,
                 },
                 thunk_target,
             )

@@ -20,6 +20,7 @@ pub struct GhidraJobOptions {
     pub project_name_override: Option<String>,
     pub ephemeral: bool,
     pub with_rtti: bool,
+    pub depth: usize,
     pub all_stubs: bool,
     pub all_labels: bool,
     pub heap_gb: u32,
@@ -29,13 +30,52 @@ pub struct GhidraJobOptions {
     pub use_flock: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GhidraRefKind {
+    Call,
+    IndirectCall,
+    Jump,
+    Data,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GhidraRefSpec {
+    pub from_va: u64,
+    pub to_va: u64,
+    pub kind: GhidraRefKind,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GhidraEnrichment {
+    pub neighborhood: Vec<FunctionEntry>,
     pub callees: Vec<FunctionEntry>,
     pub closure_refs: Vec<FunctionEntry>,
     pub labels: Vec<(u64, String)>,
     pub strings: Vec<(u64, usize)>,
+    pub string_headers: Vec<u64>,
+    pub prototypes: Vec<(u64, String)>,
+    pub refs: Vec<GhidraRefSpec>,
     pub structs_c: String,
+}
+
+pub fn ghidra_import_spec_for_image(
+    _img: &BinaryImage,
+    idx: &FunctionIndex,
+) -> (&'static str, Option<&'static str>) {
+    (
+        processor_for_arch(idx.arch),
+        (idx.kind == IndexKind::GoPclntab).then_some("golang"),
+    )
+}
+
+pub fn build_ghidra_enrichment_with_depth(
+    img: &BinaryImage,
+    idx: &FunctionIndex,
+    disasm_targets: &[FunctionEntry],
+    _depth: usize,
+    with_rtti: bool,
+) -> GhidraEnrichment {
+    build_ghidra_enrichment(img, idx, disasm_targets, with_rtti)
 }
 
 pub fn build_ghidra_enrichment(
@@ -136,10 +176,14 @@ pub fn build_ghidra_enrichment(
     }
 
     GhidraEnrichment {
+        neighborhood: Vec::new(),
         callees,
         closure_refs,
         labels,
         strings,
+        string_headers: Vec::new(),
+        prototypes: Vec::new(),
+        refs: Vec::new(),
         structs_c,
     }
 }

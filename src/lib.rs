@@ -13,7 +13,10 @@ pub mod xref;
 
 pub use diff::diff_binaries;
 pub use disasm::{DisasmFunction, DisasmLine, DisasmSyntax, disassemble_function};
-pub use ghidra::{GhidraEnrichment, build_ghidra_enrichment};
+pub use ghidra::{
+    GhidraEnrichment, GhidraRefKind, GhidraRefSpec, build_ghidra_enrichment,
+    build_ghidra_enrichment_with_depth, ghidra_import_spec_for_image,
+};
 pub use image::{BinaryImage, DataRange, MappedSegment, RelocatedWords, SectionInfo};
 pub use isa::{CodeRef, CodeRefKind, detect_thunk_target, visit_code_refs};
 pub use names::{VtableInfo, VtableKind, VtableSlot, extract_vtables};
@@ -77,6 +80,29 @@ pub enum NameOrigin {
     Propagated,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallingAbi {
+    #[default]
+    SysV,
+    Win64,
+    Aapcs64,
+    AppleAarch64,
+    GoAbiInternal,
+    GoAbi0,
+}
+
+impl CallingAbi {
+    pub fn platform_default(format: BinaryFormat, arch: Arch) -> Self {
+        match (format, arch) {
+            (BinaryFormat::Pe64, _) => Self::Win64,
+            (BinaryFormat::MachO64, Arch::Aarch64) => Self::AppleAarch64,
+            (_, Arch::Aarch64) => Self::Aapcs64,
+            (_, Arch::X86_64) => Self::SysV,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FunctionEntry {
     pub start_va: u64,
@@ -85,6 +111,10 @@ pub struct FunctionEntry {
     pub source: String,
     #[serde(default)]
     pub origin: NameOrigin,
+    #[serde(default)]
+    pub abi: CallingAbi,
+    #[serde(default)]
+    pub no_return: bool,
 }
 
 impl FunctionEntry {
@@ -224,6 +254,8 @@ pub struct GoMethod {
     pub name: String,
     pub ifn_va: Option<u64>,
     pub tfn_va: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c_prototype: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -71,6 +71,8 @@ pub fn load_go_pclntab(img: &BinaryImage) -> Result<FunctionIndex> {
                     name: format!("go_func_{start_va:x}"),
                     source: String::new(),
                     origin: crate::NameOrigin::None,
+                    abi: crate::CallingAbi::default(),
+                    no_return: false,
                 };
             }
 
@@ -119,6 +121,8 @@ pub fn load_go_pclntab(img: &BinaryImage) -> Result<FunctionIndex> {
                 name,
                 source,
                 origin,
+                abi: crate::CallingAbi::default(),
+                no_return: false,
             }
         })
         .collect();

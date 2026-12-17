@@ -604,6 +604,7 @@ fn decode_type_info(
                         name: mname,
                         ifn_va: None,
                         tfn_va: None,
+                        c_prototype: None,
                     });
                 }
             }
@@ -643,6 +644,7 @@ fn decode_type_info(
                             name: mname,
                             ifn_va: (ifn > 0).then(|| text_start + ifn as u64),
                             tfn_va: (tfn > 0).then(|| text_start + tfn as u64),
+                            c_prototype: None,
                         });
                     }
                 }
