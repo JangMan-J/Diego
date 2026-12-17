@@ -1,0 +1,100 @@
+<div align="center">
+
+# GoneIn60ms
+
+**`diego` — find, trace, diff, and decompile individual functions in stripped Go and native binaries in seconds.**
+
+[What it does](#what-it-does) · [Get started](#get-started) · [Commands](#commands) · [How it works](#how-it-works)
+
+</div>
+
+`diego` answers practical reverse-engineering questions on 64-bit ELF, Mach-O, and PE binaries—what functions exist, who calls what, what structs and strings a package uses, what changed between two releases, and what a specific routine looks like as C pseudocode—without waiting half an hour for Ghidra to auto-analyze the entire executable. Target files are memory-mapped read-only and left untouched on disk.
+
+Built for unencrypted 64-bit `x86_64` and `arm64` binaries that still carry Go runtime metadata or DWARF `.eh_frame` unwind tables. It does not unpack `UPX` archives, deobfuscate `garble`-scrubbed symbol tables, analyze 32-bit targets, or attach to running processes.
+
+## What it does
+
+- **Instant function and source lookup.** Lists function names, code ranges, byte sizes, and original `file:line` origins across 300+ MB stripped Go binaries (including Go 1.27 and 1.28 builds that stock Ghidra 12.2 cannot bootstrap) via `info` and `search`.
+- **Stripped Rust and C++ fallback.** Falls back automatically under `--mode auto` to `.eh_frame` unwind records when Go metadata is absent, recovering procedure boundaries and attributing stripped Rust routines to `.rs:line` panic locations.
+- **Whole-binary call navigation.** Traces incoming callers (`callers`) and outgoing callees or closures (`callees`) across hundreds of thousands of functions in under a second without starting a JVM.
+- **Type and string recovery.** Extracts Go struct definitions with field offsets and tags (`types -k struct`), interface dispatch bindings (`types --itabs`), and non-NUL-terminated UTF-8 string constants (`strings -f <fn>`).
+- **Noise-free release diffing.** Compares two builds with `diff <old> <new>` while ignoring shifted memory addresses and alignment padding, isolating functions whose logic, callees, or constants actually changed.
+- **Targeted headless Ghidra decompilation.** Decompiles only the functions you ask for (`decompile`), pre-labeling their callees, Go types, interface tables, and string literals inside a cached `-noanalysis` `.gpr` project that also plugs directly into `REA_GHIDRA_PROJECT_PATH`.
+
+## Get started
+
+`info`, `search`, `callers`, `callees`, `types`, `strings`, and `diff` run standalone with no runtime dependencies. `decompile` and `seed-gpr` use a local Ghidra 12.x installation (`GHIDRA_INSTALL_DIR`) and JDK 21+ (`JAVA_HOME`). Install the `diego` binary from git or a local checkout:
+
+```sh
+cargo install --git https://github.com/JangMan-J/GoneIn60ms
+```
+
+Search a stripped Go binary for functions of interest, check who calls one, and decompile just that routine:
+
+```sh
+diego search ~/go/bin/app 'internal/config.*Load'
+diego callers ~/go/bin/app 'example.com/app/internal/config.Load'
+diego decompile ~/go/bin/app 'example.com/app/internal/config.Load'
+```
+
+```text
+0xe1d9a40	0xe1d9d40	   768	example.com/app/internal/config.Load	internal/config/config.go:173
+# callgraph built in 284.7 ms (1282165 total edges) — 1 matches:
+  ["direct_call"] example.com/app/internal/server.(*Server).loadConfig (0xe620b40) -> example.com/app/internal/config.Load @ 0xe620d20
+```
+
+The first `decompile` call creates a reusable `-noanalysis` Ghidra project under `/var/tmp/$USER-diego/projects/` in ~20 seconds on a 372 MB binary; subsequent decompilations against the same binary finish in ~5–7 seconds.
+
+## Commands
+
+| Command | Practical use |
+| --- | --- |
+| `diego info <bin>` | Confirm container format, architecture, Go compiler version, code span, and total function count. |
+| `diego search <bin> [pattern]` | Locate functions by regex, literal substring (`-F`), or original source file path (`-s`). |
+| `diego callers <bin> <fn>` | See which routines call `<fn>` directly, or walk upstream call chains with `-d <depth>`. |
+| `diego callees <bin> <fn>` | Inspect routines and closures invoked by `<fn>` before deciding which helpers to decompile next. |
+| `diego types <bin> [pattern]` | Inspect Go struct layouts (`-k struct`), export C headers (`--c-header`), or list interface tables (`--itabs`). |
+| `diego strings <bin> [-f <fn>]` | Pull readable UTF-8 literals out of a specific function (`-f`) or across all read-only data sections. |
+| `diego diff <old> <new>` | Spot added, removed, and modified functions between two releases; add `--decompile-modified` to read the new C code. |
+| `diego decompile <bin> <fn...>` | Decompile named functions, `0x<va>` addresses, or regex matches (`-e`) in parallel across `-j <workers>`. |
+| `diego seed-gpr <bin> [dir]` | Pre-populate a `.gpr` project for a package slice (`-m <regex>`) so Ghidra GUI or `rea` opens ready to query. |
+
+To compare two versions of a service, filter to one subsystem, and immediately decompile the changed routines:
+
+```sh
+diego diff ./service-2.8.61 ./service-2.8.62 -m 'auth|config' --decompile-modified -o changes.c
+```
+
+To expose a seeded package slice to `rea` without triggering Ghidra's whole-binary auto-analysis:
+
+```sh
+diego seed-gpr ~/go/bin/app -m '^example.com/app/internal/'
+REA_GHIDRA_PROJECT_PATH=/var/tmp/$USER-diego/projects/app-810cd92324540c22/app.gpr \
+  rea-run myseat 16 4 -- rea function ~/go/bin/app \
+  --procedure 'example.com/app/internal/config.Load' --provider ghidra --json
+```
+
+## How it works
+
+Standard disassemblers stall on large Go and Rust executables for two reasons: Go binaries linked with newer toolchains or custom linker scripts often fail Ghidra's built-in Go bootstrap (for example when `.gopclntab` is folded into `.lrodata`, `runtime.firstmoduledata` fields are populated via `.rela.dyn` `R_*_RELATIVE` relocations, or `.go.buildinfo` declares a Go version newer than Ghidra's bundled JSON snapshots), and falling back to generic recursive disassembly forces a single-threaded crawl across tens or hundreds of megabytes of `.text`.
+
+`diego` sidesteps that crawl by reading the binary's own function-boundary tables directly from a read-only `mmap` (`src/image.rs`). On Go binaries (`src/pclntab.rs`), it resolves `moduledata` and `textsectmap` through relocated pointers, verifies `maxpc - minpc` against `ftab`, and decodes function spans and `file:line` records in parallel via `rayon`. For RTTI (`src/rtti.rs`), it detects both Go 1.18–1.26 `typelinks`/`itablinks` slices and Go 1.27+ contiguous `typedesclen`/`itaboffset` type streams, following pointer fields transitively so structs referenced only by pointer remain visible, and pairs PC-relative address loads with consecutive Go `abi-internal` length registers to recover inline strings that have no NUL terminator. On non-Go ELF binaries (`src/ehframe.rs`), it decodes DWARF `.eh_frame` CIE/FDE ranges and cross-references `core::panic::Location` descriptors in read-only data.
+
+When `decompile` or `seed-gpr` runs (`src/ghidra.rs`), `diego` writes its embedded `DiegoHeadless.java` script and invokes Ghidra's `analyzeHeadless` with `-noanalysis` (and `-cspec golang` on Go targets), coordinating heap and CPU reservations through `rea-run` when available on `PATH`. Inside Ghidra, `DisassembleCommand` runs with `enableCodeAnalysis(false)` and an `AddressSet` restricted to the requested `[start_va, end_va - 1]` spans, creates lightweight 1-byte `abi-internal` stubs for direct callees, imports C structs via `CParser`, defines fixed-length `StringDataType` data at string addresses, labels referenced `go.type.*` and `go.itab.*` symbols, and fans decompilation out across `ParallelDecompiler` workers. Cached projects live under `/var/tmp/$USER-diego/projects/` (avoiding dot-prefixed directory names rejected by `GhidraURL`). Because undisassembled functions outside your selected slices are not decoded in the `.gpr` database, use `diego callers` rather than Ghidra xrefs when you need whole-binary incoming caller coverage.
+
+## Build from source
+
+Requires Rust 1.85+ (`edition = "2024"`), plus `go` and `rustc` on `PATH` to compile the cross-format test fixtures during integration checks:
+
+```sh
+cargo install --path .
+cargo test
+```
+
+---
+
+<div align="center">
+
+[Architecture](kernel.md) · [Invariants](invariants.md) · [Glossary](glossary.md) · [MIT License](LICENSE)
+
+</div>

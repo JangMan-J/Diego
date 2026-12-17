@@ -1,0 +1,380 @@
+use diego::{
+    Arch, BinaryFormat, BinaryImage, CallGraph, FunctionIndex, IndexKind, IndexMode,
+    diff_binaries, extract_rtti, extract_strings,
+};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+struct GoFixtures {
+    _dir: PathBuf,
+    elf_v1: PathBuf,
+    elf_v2: PathBuf,
+    macho_arm64: PathBuf,
+    pe_x64: PathBuf,
+    rust_stripped: PathBuf,
+}
+
+fn fixtures() -> &'static GoFixtures {
+    static FIXTURES: OnceLock<GoFixtures> = OnceLock::new();
+    FIXTURES.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("diego-it-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("v1")).expect("mkdir v1");
+        fs::create_dir_all(dir.join("v2")).expect("mkdir v2");
+
+        let go_mod = "module example.com/sample\n\ngo 1.25\n";
+        let src_v1 = r#"package main
+
+import (
+	"fmt"
+	"os"
+)
+
+type Formatter interface {
+	FormatLabel(prefix string) string
+}
+
+type EndpointConfig struct {
+	HostPort string `json:"host_port"`
+	MaxConns int    `json:"max_conns"`
+	TLS      bool   `json:"tls"`
+}
+
+//go:noinline
+func (c *EndpointConfig) FormatLabel(prefix string) string {
+	return prefix + "::" + c.HostPort + "::PROTO_BANNER_ALPHA_9941"
+}
+
+//go:noinline
+func UnchangedHelper(x int) int {
+	acc := x * 17
+	for i := 0; i < 5; i++ {
+		acc ^= (acc << 3) + i + 0x5151
+	}
+	return acc
+}
+
+//go:noinline
+func InvokeFormatter(f Formatter, prefix string) string {
+	return f.FormatLabel(prefix)
+}
+
+//go:noinline
+func TargetRoutine(cfg *EndpointConfig, n int) string {
+	v := UnchangedHelper(n)
+	if v == -999999 {
+		return "UNREACHABLE_SENTINEL_LITERAL_7782"
+	}
+	return InvokeFormatter(cfg, "ENDPOINT_TAG_V1_8831")
+}
+
+//go:noinline
+func RemovedInV2(a int) int {
+	return a + 424242
+}
+
+func main() {
+	cfg := &EndpointConfig{HostPort: "127.0.0.1:8443", MaxConns: len(os.Args), TLS: true}
+	fmt.Println(TargetRoutine(cfg, len(os.Args)))
+	fmt.Println(RemovedInV2(3))
+}
+"#;
+
+        let src_v2 = r#"package main
+
+import (
+	"fmt"
+	"os"
+)
+
+type Formatter interface {
+	FormatLabel(prefix string) string
+}
+
+type EndpointConfig struct {
+	HostPort string `json:"host_port"`
+	MaxConns int    `json:"max_conns"`
+	TLS      bool   `json:"tls"`
+}
+
+// Padding function before UnchangedHelper so UnchangedHelper's VA shifts in v2!
+//go:noinline
+func AddedInV2ShiftPadding(seed int) int {
+	total := seed + 0x1337
+	for i := 0; i < 11; i++ {
+		total = (total * 33) ^ (i * 97)
+	}
+	return total
+}
+
+//go:noinline
+func (c *EndpointConfig) FormatLabel(prefix string) string {
+	return prefix + "::" + c.HostPort + "::PROTO_BANNER_ALPHA_9941"
+}
+
+//go:noinline
+func UnchangedHelper(x int) int {
+	acc := x * 17
+	for i := 0; i < 5; i++ {
+		acc ^= (acc << 3) + i + 0x5151
+	}
+	return acc
+}
+
+//go:noinline
+func InvokeFormatter(f Formatter, prefix string) string {
+	return f.FormatLabel(prefix)
+}
+
+// Modified body in v2!
+//go:noinline
+func TargetRoutine(cfg *EndpointConfig, n int) string {
+	v := UnchangedHelper(n + 99)
+	if v == -123456 {
+		return "UNREACHABLE_SENTINEL_LITERAL_V2"
+	}
+	return InvokeFormatter(cfg, "ENDPOINT_TAG_V2_MODIFIED")
+}
+
+func main() {
+	cfg := &EndpointConfig{HostPort: "127.0.0.1:8443", MaxConns: len(os.Args), TLS: true}
+	fmt.Println(AddedInV2ShiftPadding(len(os.Args)))
+	fmt.Println(TargetRoutine(cfg, len(os.Args)))
+}
+"#;
+
+        fs::write(dir.join("v1/go.mod"), go_mod).unwrap();
+        fs::write(dir.join("v1/main.go"), src_v1).unwrap();
+        fs::write(dir.join("v2/go.mod"), go_mod).unwrap();
+        fs::write(dir.join("v2/main.go"), src_v2).unwrap();
+
+        let elf_v1 = dir.join("sample_linux_amd64_v1");
+        let elf_v2 = dir.join("sample_linux_amd64_v2");
+        let macho_arm64 = dir.join("sample_darwin_arm64");
+        let pe_x64 = dir.join("sample_windows_amd64.exe");
+
+        build_go(&dir.join("v1"), "linux", "amd64", &elf_v1);
+        build_go(&dir.join("v2"), "linux", "amd64", &elf_v2);
+        build_go(&dir.join("v1"), "darwin", "arm64", &macho_arm64);
+        build_go(&dir.join("v1"), "windows", "amd64", &pe_x64);
+
+        let rust_src = dir.join("sample_rust.rs");
+        let rust_stripped = dir.join("sample_rust_stripped");
+        fs::write(
+            &rust_src,
+            r#"
+#[inline(never)]
+fn inner_worker(x: usize) -> usize {
+    if x == 0xdead_beef {
+        panic!("RUST_PANIC_MARKER_4491");
+    }
+    x.wrapping_mul(31).wrapping_add(7)
+}
+
+#[inline(never)]
+fn outer_driver(n: usize) -> usize {
+    inner_worker(n) ^ inner_worker(n + 1)
+}
+
+fn main() {
+    let n = std::env::args().len();
+    std::process::exit((outer_driver(n) & 0x7f) as i32);
+}
+"#,
+        )
+        .unwrap();
+
+        let st = Command::new("rustc")
+            .args([
+                "-C",
+                "opt-level=1",
+                "-C",
+                "strip=symbols",
+                "-C",
+                "force-unwind-tables=yes",
+                rust_src.to_str().unwrap(),
+                "-o",
+                rust_stripped.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke rustc");
+        assert!(st.success(), "rustc build failed");
+
+        GoFixtures {
+            _dir: dir,
+            elf_v1,
+            elf_v2,
+            macho_arm64,
+            pe_x64,
+            rust_stripped,
+        }
+    })
+}
+
+fn build_go(workdir: &Path, goos: &str, goarch: &str, out: &Path) {
+    let st = Command::new("go")
+        .current_dir(workdir)
+        .env("CGO_ENABLED", "0")
+        .env("GOOS", goos)
+        .env("GOARCH", goarch)
+        .args(["build", "-buildvcs=false", "-ldflags=-s -w", "-o", out.to_str().unwrap(), "."])
+        .status()
+        .expect("invoke go build");
+    assert!(st.success(), "go build {goos}/{goarch} failed");
+}
+
+#[test]
+fn cross_format_pclntab_recovery() {
+    let fx = fixtures();
+
+    for (path, expected_fmt, expected_arch) in [
+        (&fx.elf_v1, BinaryFormat::Elf64, Arch::X86_64),
+        (&fx.macho_arm64, BinaryFormat::MachO64, Arch::Aarch64),
+        (&fx.pe_x64, BinaryFormat::Pe64, Arch::X86_64),
+    ] {
+        let img = BinaryImage::open(path, None).expect("open image");
+        assert_eq!(img.format, expected_fmt);
+        assert_eq!(img.arch, expected_arch);
+
+        let idx = FunctionIndex::load(&img, IndexMode::Go).expect("load pclntab");
+        assert_eq!(idx.kind, IndexKind::GoPclntab);
+        assert!(idx.functions.len() > 500, "expected stdlib + main funcs");
+
+        let target = idx
+            .functions
+            .iter()
+            .find(|f| f.name == "main.TargetRoutine")
+            .expect("find main.TargetRoutine");
+        assert!(target.size() >= 32);
+        assert!(
+            target.source.ends_with("main.go:32") || target.source.contains("main.go:"),
+            "expected main.go source line, got {}",
+            target.source
+        );
+    }
+}
+
+#[test]
+fn go_rtti_and_strings_recovery() {
+    let fx = fixtures();
+    let img = BinaryImage::open(&fx.elf_v1, None).unwrap();
+    let idx = FunctionIndex::load(&img, IndexMode::Go).unwrap();
+
+    let rtti = extract_rtti(&img, &idx).expect("extract_rtti");
+    let cfg_struct = rtti
+        .types
+        .iter()
+        .find(|t| t.kind == "struct" && t.name.ends_with("EndpointConfig"))
+        .expect("EndpointConfig struct in RTTI");
+    let field_names: Vec<&str> = cfg_struct.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(field_names, vec!["HostPort", "MaxConns", "TLS"]);
+    assert!(cfg_struct.fields[0].tag.contains("host_port"));
+
+    let has_itab = rtti.itabs.iter().any(|it| {
+        it.interface_name.contains("Formatter") && it.concrete_name.contains("EndpointConfig")
+    });
+    assert!(has_itab, "expected itab binding *EndpointConfig -> Formatter");
+
+    let target_fn = idx
+        .functions
+        .iter()
+        .find(|f| f.name == "main.TargetRoutine")
+        .cloned()
+        .unwrap();
+    let scoped_strings = extract_strings(&img, &idx, Some(&[target_fn]), 6, 100);
+    assert!(
+        scoped_strings
+            .iter()
+            .any(|s| s.value == "ENDPOINT_TAG_V1_8831"),
+        "expected inline register-loaded string literal in TargetRoutine, got {:?}",
+        scoped_strings
+    );
+}
+
+#[test]
+fn callgraph_callers_and_callees() {
+    let fx = fixtures();
+    for path in [&fx.elf_v1, &fx.macho_arm64] {
+        let img = BinaryImage::open(path, None).unwrap();
+        let idx = FunctionIndex::load(&img, IndexMode::Go).unwrap();
+        let cg = CallGraph::build(&img, &idx);
+
+        let target_i = idx
+            .functions
+            .iter()
+            .position(|f| f.name == "main.TargetRoutine")
+            .unwrap();
+        let helper_i = idx
+            .functions
+            .iter()
+            .position(|f| f.name == "main.UnchangedHelper")
+            .unwrap();
+
+        let callees: Vec<&str> = cg
+            .callees_of(target_i)
+            .into_iter()
+            .map(|e| idx.functions[e.callee_idx].name.as_str())
+            .collect();
+        assert!(
+            callees.contains(&"main.UnchangedHelper"),
+            "expected TargetRoutine -> UnchangedHelper in {:?}, got {:?}",
+            path,
+            callees
+        );
+
+        let callers: Vec<&str> = cg
+            .callers_of(helper_i)
+            .into_iter()
+            .map(|e| idx.functions[e.caller_idx].name.as_str())
+            .collect();
+        assert!(callers.contains(&"main.TargetRoutine"));
+    }
+}
+
+#[test]
+fn release_diff_ignores_layout_shift() {
+    let fx = fixtures();
+    let img1 = BinaryImage::open(&fx.elf_v1, None).unwrap();
+    let idx1 = FunctionIndex::load(&img1, IndexMode::Go).unwrap();
+    let img2 = BinaryImage::open(&fx.elf_v2, None).unwrap();
+    let idx2 = FunctionIndex::load(&img2, IndexMode::Go).unwrap();
+
+    // Confirm UnchangedHelper actually shifted virtual address between v1 and v2
+    let h1 = idx1.functions.iter().find(|f| f.name == "main.UnchangedHelper").unwrap();
+    let h2 = idx2.functions.iter().find(|f| f.name == "main.UnchangedHelper").unwrap();
+    assert_ne!(h1.start_va, h2.start_va, "UnchangedHelper VA should shift in v2");
+
+    let report = diff_binaries(&img1, &idx1, &img2, &idx2);
+    assert!(report.added.iter().any(|e| e.name == "main.AddedInV2ShiftPadding"));
+    assert!(report.removed.iter().any(|e| e.name == "main.RemovedInV2"));
+    assert!(report.modified.iter().any(|e| e.name == "main.TargetRoutine"));
+    assert!(
+        !report.modified.iter().any(|e| e.name == "main.UnchangedHelper"),
+        "UnchangedHelper only shifted VA and should not be flagged modified"
+    );
+    assert!(
+        !report.modified.iter().any(|e| e.name == "main.(*EndpointConfig).FormatLabel"),
+        "FormatLabel only shifted VA and should not be flagged modified"
+    );
+}
+
+#[test]
+fn stripped_rust_ehframe_recovery() {
+    let fx = fixtures();
+    let img = BinaryImage::open(&fx.rust_stripped, None).unwrap();
+    let idx = FunctionIndex::load(&img, IndexMode::Auto).expect("auto fallback to eh_frame");
+    assert_eq!(idx.kind, IndexKind::EhFrame);
+    assert!(
+        idx.functions.len() >= 20,
+        "expected FDE function entries from stripped Rust binary, got {}",
+        idx.functions.len()
+    );
+    assert!(
+        idx.functions
+            .iter()
+            .any(|f| f.source.contains("sample_rust.rs")),
+        "expected Rust panic Location source attribution on inner_worker FDE"
+    );
+}

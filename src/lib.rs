@@ -1,0 +1,264 @@
+pub mod callgraph;
+pub mod diff;
+pub mod ehframe;
+pub mod ghidra;
+pub mod image;
+pub mod pclntab;
+pub mod rtti;
+
+pub use diff::diff_binaries;
+pub use image::{BinaryImage, MappedSegment, SectionInfo};
+pub use rtti::{extract_rtti, extract_strings, render_c_structs};
+
+use anyhow::Result;
+use clap::ValueEnum;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum BinaryFormat {
+    Elf64,
+    MachO64,
+    Pe64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Arch {
+    X86_64,
+    #[value(alias = "arm64")]
+    Aarch64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexMode {
+    Auto,
+    Go,
+    #[value(alias = "ehframe")]
+    EhFrame,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexKind {
+    GoPclntab,
+    EhFrame,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FunctionEntry {
+    pub start_va: u64,
+    pub end_va: u64,
+    pub name: String,
+    pub source: String,
+}
+
+impl FunctionEntry {
+    #[inline]
+    pub fn size(&self) -> u64 {
+        self.end_va.saturating_sub(self.start_va)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionIndex {
+    pub binary_path: PathBuf,
+    pub format: BinaryFormat,
+    pub arch: Arch,
+    pub is_pie: bool,
+    pub min_load_vaddr: u64,
+    pub kind: IndexKind,
+    pub go_version: Option<String>,
+    pub pcheader_va: Option<u64>,
+    pub pcheader_magic: Option<u32>,
+    pub moduledata_va: Option<u64>,
+    pub text_start: u64,
+    pub text_end: u64,
+    pub file_count: usize,
+    pub functions: Vec<FunctionEntry>,
+}
+
+impl FunctionIndex {
+    pub fn load(img: &BinaryImage, mode: IndexMode) -> Result<Self> {
+        match mode {
+            IndexMode::Go => pclntab::load_go_pclntab(img),
+            IndexMode::EhFrame => ehframe::load_ehframe_index(img),
+            IndexMode::Auto => match pclntab::load_go_pclntab(img) {
+                Ok(idx) => Ok(idx),
+                Err(go_err) => ehframe::load_ehframe_index(img).map_err(|eh_err| {
+                    anyhow::anyhow!("auto index failed: Go pclntab ({go_err}); .eh_frame ({eh_err})")
+                }),
+            },
+        }
+    }
+
+    pub fn select(
+        &self,
+        selectors: &[String],
+        use_regex: bool,
+        limit: usize,
+    ) -> Result<Vec<FunctionEntry>> {
+        let by_va: HashMap<u64, usize> = self
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.start_va, i))
+            .collect();
+        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, f) in self.functions.iter().enumerate() {
+            by_name.entry(f.name.as_str()).or_default().push(i);
+        }
+
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+
+        for sel in selectors {
+            if !use_regex {
+                if let Some(hex_str) = sel.strip_prefix("0x").or_else(|| sel.strip_prefix("0X")) {
+                    if let Ok(va) = u64::from_str_radix(hex_str, 16) {
+                        if let Some(&i) = by_va.get(&va) {
+                            let f = &self.functions[i];
+                            if seen.insert(f.start_va) {
+                                out.push(f.clone());
+                            }
+                            continue;
+                        }
+                        if let Err(pos) = self.functions.binary_search_by_key(&va, |f| f.start_va) {
+                            if pos > 0 && va < self.functions[pos - 1].end_va {
+                                let f = &self.functions[pos - 1];
+                                if seen.insert(f.start_va) {
+                                    out.push(f.clone());
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if let Some(ixs) = by_name.get(sel.as_str()) {
+                    for &i in ixs {
+                        let f = &self.functions[i];
+                        if seen.insert(f.start_va) {
+                            out.push(f.clone());
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            let pat = if use_regex {
+                sel.clone()
+            } else {
+                regex::escape(sel)
+            };
+            let rx = Regex::new(&pat)?;
+            for f in &self.functions {
+                if rx.is_match(&f.name) {
+                    if seen.insert(f.start_va) {
+                        out.push(f.clone());
+                    }
+                    if limit > 0 && out.len() >= limit {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        if limit > 0 && out.len() > limit {
+            out.truncate(limit);
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoStructField {
+    pub name: String,
+    pub type_name: String,
+    pub offset: u64,
+    pub embedded: bool,
+    pub tag: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoMethod {
+    pub name: String,
+    pub ifn_va: Option<u64>,
+    pub tfn_va: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoTypeInfo {
+    pub va: u64,
+    pub name: String,
+    pub kind: String,
+    pub size: u64,
+    pub pkg_path: String,
+    pub fields: Vec<GoStructField>,
+    pub methods: Vec<GoMethod>,
+    pub elem_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoItabInfo {
+    pub va: u64,
+    pub interface_name: String,
+    pub concrete_name: String,
+    pub methods: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RttiCatalog {
+    pub layout: String,
+    pub types: Vec<GoTypeInfo>,
+    pub itabs: Vec<GoItabInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoStringLiteral {
+    pub va: u64,
+    pub len: usize,
+    pub value: String,
+    pub ref_from_va: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeKind {
+    DirectCall,
+    TailJump,
+    CodeRef,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallEdge {
+    pub caller_idx: usize,
+    pub callee_idx: usize,
+    pub site_va: u64,
+    pub kind: EdgeKind,
+}
+
+pub struct CallGraph {
+    pub edges: Vec<CallEdge>,
+    pub(crate) out_adj: Vec<Vec<usize>>,
+    pub(crate) in_adj: Vec<Vec<usize>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffEntry {
+    pub name: String,
+    pub old_va: Option<u64>,
+    pub new_va: Option<u64>,
+    pub old_size: Option<u64>,
+    pub new_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffReport {
+    pub added: Vec<DiffEntry>,
+    pub removed: Vec<DiffEntry>,
+    pub modified: Vec<DiffEntry>,
+    pub unchanged_count: usize,
+}
