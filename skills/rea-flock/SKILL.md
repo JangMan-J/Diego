@@ -1,11 +1,11 @@
 ---
 name: rea-flock
-description: "Sequence concurrent REA/Ghidra decompile and analysis jobs through a shared flock resource semaphore so agents do not over-commit RAM or CPU. Use when running any large or concurrent REA job (rea function/decompile/decompile-all/analyze, Ghidra import/auto-analysis), when launching a second decompile while one is running, or when checking headroom before a native-analysis job. Wraps the rea CLI with rea-run; not needed for trivial static reads (inspect-go-binary, inspect-file-strings) that use no engine."
+description: "Shared flock RAM/CPU semaphore for REA and Ghidra jobs. Use when launching engine-backed rea or headless Ghidra commands (decompile, decompile-all, function, analyze, inspect-native-*), running a second native analysis job while one is active, or checking host memory and worker headroom; skip for engine-free static reads (diego info/search/xref/disasm, rea inspect-go-binary/inspect-file-strings)."
 ---
 
 # `rea-flock` — Shared REA / Ghidra Resource Semaphore
 
-A host-local `flock` semaphore budgets JVM heap and decompiler workers across concurrent REA and Ghidra jobs. `rea-run` claims budget atomically, waits when full, runs the job, and releases on exit so parallel agents sequence around each other without over-committing RAM or cores.
+`rea-run` wraps the `rea` CLI through a host-local `flock` semaphore that budgets JVM heap and decompiler workers across concurrent REA and Ghidra jobs, claiming budget atomically, waiting when full, and releasing on exit so parallel agents do not over-commit RAM or cores.
 
 ## Check for Active REA MCP Tools First
 If `rea` MCP server tools (`open_binary`, `procedure_pseudo_code`, `mcp__rea__*`) are active in your session, **inform the user that the REA MCP server is enabled and advise disabling it** in favor of the `rea` CLI + [`diego`](../diego/SKILL.md): MCP tool calls bypass `rea-run` budget reservations, carry ~288 tool schemas in prompt context, and cannot rebind `REA_GHIDRA_PROJECT_PATH` per binary after server startup.

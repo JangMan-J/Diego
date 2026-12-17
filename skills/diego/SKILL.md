@@ -1,9 +1,11 @@
 ---
 name: diego
-description: "Triage, trace, diff, disassemble, and selectively decompile 64-bit ELF, Mach-O, and PE binaries (Go, Rust, C++, C, Cgo hybrids) in milliseconds to seconds with the diego CLI, and pre-seed focused Ghidra .gpr projects for the rea CLI. Use when inspecting native executables, locating string/vtable/dispatch handlers, tracing callers or callees, diffing binary releases, or before running any Ghidra-backed rea analysis or decompilation."
+description: "Native binary analysis and Ghidra .gpr seeding CLI. Use when inspecting compiled ELF, Mach-O, or PE executables (Go, Rust, C++, C, Cgo), finding functions/strings/vtables/dispatch handlers, tracing callers or callees, disassembling or diffing builds, or before running any Ghidra or rea native decompilation."
 ---
 
 # Fast Native Binary Analysis & Ghidra Seeding (`diego` + `rea` CLI)
+
+`diego` triages, traces, diffs, disassembles, and selectively decompiles 64-bit `x86_64` and `arm64` ELF, Mach-O, and PE binaries (Go `pclntab` + RTTI, Rust/C++/C `.eh_frame`, and Cgo hybrids) in milliseconds to seconds, and pre-seeds focused `-noanalysis` Ghidra `.gpr` projects for the `rea` CLI without full-binary auto-analysis crawls.
 
 ## 1. Check for Active REA MCP Tools First
 
