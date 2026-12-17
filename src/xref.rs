@@ -104,7 +104,7 @@ pub fn resolve_xrefs_for_strings(
     grouped
 }
 
-fn non_exec_ranges(img: &BinaryImage) -> Vec<(u64, &[u8])> {
+pub(crate) fn non_exec_ranges(img: &BinaryImage) -> Vec<(u64, &[u8])> {
     let mut ranges = Vec::new();
     if !img.sections.is_empty() {
         for sec in &img.sections {

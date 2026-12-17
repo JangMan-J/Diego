@@ -3,13 +3,13 @@ use clap::{Parser, Subcommand};
 use diego::ghidra::{GhidraJobOptions, run_ghidra_job};
 use diego::xref::resolve_xrefs_for_strings;
 use diego::{
-    Arch, BinaryImage, CallGraph, DispatchKind, FunctionEntry, FunctionIndex, IndexMode, XrefKind,
-    XrefQuery, detect_dispatch, diff_binaries, extract_rtti, extract_strings, find_xrefs,
-    render_c_structs,
+    Arch, BinaryImage, CallGraph, DispatchKind, FunctionEntry, FunctionIndex, IndexMode,
+    NameOrigin, XrefKind, XrefQuery, detect_dispatch, diff_binaries, extract_rtti, extract_strings,
+    find_xrefs, render_c_structs,
 };
 use regex::Regex;
 use serde_json::json;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -416,6 +416,22 @@ fn main() -> Result<()> {
             let img = BinaryImage::open(&binary, arch)?;
             let idx = FunctionIndex::load(&img, mode)?;
             let parse_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+            let mut origin_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+            let mut named_functions = 0usize;
+            for f in &idx.functions {
+                let label = match f.origin {
+                    NameOrigin::None => continue,
+                    NameOrigin::Symbol => "symbol",
+                    NameOrigin::Metadata => "metadata",
+                    NameOrigin::CppVtable => "cpp_vtable",
+                    NameOrigin::StringTable => "string_table",
+                    NameOrigin::PanicLocation => "panic_location",
+                    NameOrigin::RustVtable => "rust_vtable",
+                    NameOrigin::Propagated => "propagated",
+                };
+                named_functions += 1;
+                *origin_counts.entry(label).or_insert(0) += 1;
+            }
             let payload = json!({
                 "binary": idx.binary_path,
                 "format": idx.format,
@@ -434,6 +450,8 @@ fn main() -> Result<()> {
                 "text_start": format!("0x{:x}", idx.text_start),
                 "text_end": format!("0x{:x}", idx.text_end),
                 "function_count": idx.functions.len(),
+                "named_functions": named_functions,
+                "name_origins": origin_counts,
                 "file_count": idx.file_count,
                 "parse_ms": parse_ms,
             });
@@ -488,6 +506,7 @@ fn main() -> Result<()> {
                             "end_va": format!("0x{:x}", f.end_va),
                             "size": f.size(),
                             "name": f.name,
+                            "origin": f.origin,
                             "source": f.source,
                         })
                     })

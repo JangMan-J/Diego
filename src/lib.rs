@@ -3,6 +3,7 @@ pub mod diff;
 pub mod ehframe;
 pub mod ghidra;
 pub mod image;
+pub mod names;
 pub mod pclntab;
 pub mod rtti;
 pub mod toolchain;
@@ -56,12 +57,28 @@ pub enum IndexKind {
     EhFrame,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NameOrigin {
+    #[default]
+    None,
+    Symbol,
+    Metadata,
+    CppVtable,
+    StringTable,
+    PanicLocation,
+    RustVtable,
+    Propagated,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FunctionEntry {
     pub start_va: u64,
     pub end_va: u64,
     pub name: String,
     pub source: String,
+    #[serde(default)]
+    pub origin: NameOrigin,
 }
 
 impl FunctionEntry {

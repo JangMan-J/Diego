@@ -70,6 +70,7 @@ pub fn load_go_pclntab(img: &BinaryImage) -> Result<FunctionIndex> {
                     end_va,
                     name: format!("go_func_{start_va:x}"),
                     source: String::new(),
+                    origin: crate::NameOrigin::None,
                 };
             }
 
@@ -82,10 +83,10 @@ pub fn load_go_pclntab(img: &BinaryImage) -> Result<FunctionIndex> {
                 0
             };
 
-            let name = if name_off >= 0 && (name_off as usize) < funcnames.len() {
-                read_cstr(funcnames, name_off as usize)
+            let (name, origin) = if name_off >= 0 && (name_off as usize) < funcnames.len() {
+                (read_cstr(funcnames, name_off as usize), crate::NameOrigin::Symbol)
             } else {
-                format!("go_func_{start_va:x}")
+                (format!("go_func_{start_va:x}"), crate::NameOrigin::None)
             };
 
             let mut source = String::new();
@@ -117,6 +118,7 @@ pub fn load_go_pclntab(img: &BinaryImage) -> Result<FunctionIndex> {
                 end_va,
                 name,
                 source,
+                origin,
             }
         })
         .collect();

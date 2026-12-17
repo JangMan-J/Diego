@@ -1,8 +1,12 @@
 use crate::image::{BinaryImage, read_cstr, read_le_i32, read_le_i64, read_le_u16, read_le_u32, read_le_u64};
-use crate::{Arch, FunctionEntry, FunctionIndex, IndexKind};
+use crate::names::{
+    MULTI_REFERRER, collect_data_names, note_referrer, propagate_names, sanitize_ident,
+};
+use crate::{Arch, FunctionEntry, FunctionIndex, IndexKind, NameOrigin};
 use anyhow::{Result, bail};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub fn load_ehframe_index(img: &BinaryImage) -> Result<FunctionIndex> {
     let eh_sec = img
@@ -99,30 +103,51 @@ pub fn load_ehframe_index(img: &BinaryImage) -> Result<FunctionIndex> {
         dedup.push((s, e));
     }
 
-    // Build Rust panic Location & structured Metadata map: anchor VA -> SourceAnchor
-    let (rust_anchors, recovered_files) = scan_rust_source_anchors(img);
+    // Build Rust panic Location & structured Metadata map, plus vtable/string-table data names
+    let starts: Vec<u64> = dedup.iter().map(|&(s, _)| s).collect();
+    let ((rust_anchors, recovered_files), data_names) = rayon::join(
+        || scan_rust_source_anchors(img),
+        || collect_data_names(img, &starts),
+    );
+
+    let referrers: Vec<AtomicU32> = (0..dedup.len()).map(|_| AtomicU32::new(0)).collect();
+    for &fn_va in &data_names.data_referenced {
+        if let Ok(idx) = starts.binary_search(&fn_va) {
+            referrers[idx].store(MULTI_REFERRER, Ordering::Relaxed);
+        }
+    }
 
     let text_start = dedup.first().map(|&(s, _)| s).unwrap_or(0);
     let text_end = dedup.iter().map(|&(_, e)| e).max().unwrap_or(0);
 
-    let functions: Vec<FunctionEntry> = dedup
-        .into_par_iter()
-        .map(|(start_va, end_va)| {
+    let (mut functions, thunk_targets): (Vec<FunctionEntry>, Vec<u32>) = dedup
+        .par_iter()
+        .enumerate()
+        .map(|(caller_idx, &(start_va, end_va))| {
             let anchor = if !rust_anchors.is_empty() {
                 find_referenced_rust_anchor(img, start_va, end_va, &rust_anchors)
             } else {
                 None
             };
+            let thunk_target =
+                scan_referrers_and_thunk(img, start_va, end_va, caller_idx, &starts, &referrers);
+
             let source = anchor
                 .as_ref()
                 .map(|a| a.source.clone())
                 .unwrap_or_default();
 
-            let name = if let Some(sym) = img.symbols.get(&start_va) {
-                demangle_symbol(sym)
+            let data_hint = data_names.hints.get(&start_va);
+
+            let (name, origin) = if let Some(sym) = img.symbols.get(&start_va) {
+                (demangle_symbol(sym), NameOrigin::Symbol)
             } else if let Some(hint) = anchor.as_ref().and_then(|a| a.symbol_hint.as_deref()) {
                 let clean = sanitize_ident(hint);
-                format!("fn_0x{start_va:x}__{clean}")
+                (format!("fn_0x{start_va:x}__{clean}"), NameOrigin::Metadata)
+            } else if let Some(&(orig @ (NameOrigin::CppVtable | NameOrigin::StringTable), ref hint)) =
+                data_hint
+            {
+                (format!("fn_0x{start_va:x}__{hint}"), orig)
             } else if !source.is_empty() {
                 let stem = source
                     .split(':')
@@ -133,19 +158,27 @@ pub fn load_ehframe_index(img: &BinaryImage) -> Result<FunctionIndex> {
                     .unwrap_or("fn")
                     .trim_end_matches(".rs");
                 let clean = sanitize_ident(stem);
-                format!("fn_0x{start_va:x}__{clean}")
+                (format!("fn_0x{start_va:x}__{clean}"), NameOrigin::PanicLocation)
+            } else if let Some(&(orig, ref hint)) = data_hint {
+                (format!("fn_0x{start_va:x}__{hint}"), orig)
             } else {
-                format!("fn_0x{start_va:x}")
+                (format!("fn_0x{start_va:x}"), NameOrigin::None)
             };
 
-            FunctionEntry {
-                start_va,
-                end_va,
-                name,
-                source,
-            }
+            (
+                FunctionEntry {
+                    start_va,
+                    end_va,
+                    name,
+                    source,
+                    origin,
+                },
+                thunk_target,
+            )
         })
-        .collect();
+        .unzip();
+
+    propagate_names(&mut functions, &referrers, &thunk_targets);
 
     let file_count = recovered_files.len();
 
@@ -173,6 +206,172 @@ fn is_in_exec(img: &BinaryImage, va: u64) -> bool {
     img.segments
         .iter()
         .any(|s| s.executable && va >= s.vaddr && va < s.vaddr + (s.filesz as u64))
+}
+
+fn is_non_exec_slot(img: &BinaryImage, va: u64) -> bool {
+    img.segments
+        .iter()
+        .any(|s| !s.executable && va >= s.vaddr && va + 8 <= s.vaddr + (s.filesz as u64))
+}
+
+fn scan_referrers_and_thunk(
+    img: &BinaryImage,
+    start_va: u64,
+    end_va: u64,
+    caller_idx: usize,
+    starts: &[u64],
+    referrers: &[AtomicU32],
+) -> u32 {
+    let len = end_va.saturating_sub(start_va) as usize;
+    let Some(code) = img.slice_at_va(start_va, len) else {
+        return u32::MAX;
+    };
+    let lo = starts.first().copied().unwrap_or(0);
+    let hi = starts.last().copied().unwrap_or(0);
+    let lookup = |va: u64| -> Option<usize> {
+        if va >= lo && va <= hi {
+            starts.binary_search(&va).ok()
+        } else {
+            None
+        }
+    };
+
+    let mut thunk_target = u32::MAX;
+
+    if img.arch == Arch::X86_64 {
+        // Check leading thunk pattern (optional `endbr64` f3 0f 1e fa, then unconditional `jmp`)
+        if len <= 24 {
+            let p = if code.starts_with(&[0xf3, 0x0f, 0x1e, 0xfa])
+                || code.starts_with(&[0xf3, 0x0f, 0x1e, 0xfb])
+            {
+                4
+            } else {
+                0
+            };
+            let rem = &code[p..];
+            let pc = start_va + p as u64;
+            let dest = if rem.first() == Some(&0xe9) && rem.len() >= 5 {
+                let disp = read_le_i32(rem, 1) as i64;
+                Some((pc + 5).wrapping_add(disp as u64))
+            } else if rem.first() == Some(&0xeb) && rem.len() >= 2 {
+                let disp = (rem[1] as i8) as i64;
+                Some((pc + 2).wrapping_add(disp as u64))
+            } else if rem.len() >= 6 && rem[0] == 0xff && rem[1] == 0x25 {
+                let disp = read_le_i32(rem, 2) as i64;
+                let got_va = (pc + 6).wrapping_add(disp as u64);
+                if is_non_exec_slot(img, got_va) {
+                    img.read_u64_relocated(got_va)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(d) = dest {
+                if let Some(ti) = lookup(d) {
+                    if ti != caller_idx {
+                        thunk_target = ti as u32;
+                    }
+                }
+            }
+        }
+
+        let n = code.len();
+        for i in 0..n.saturating_sub(4) {
+            let op = code[i];
+            let site = start_va + i as u64;
+            if (op == 0xe8 || op == 0xe9) && i + 5 <= n {
+                let disp = read_le_i32(code, i + 1) as i64;
+                let dest = (site + 5).wrapping_add(disp as u64);
+                if let Some(ci) = lookup(dest) {
+                    note_referrer(referrers, ci, caller_idx);
+                }
+            } else if op == 0xff && i + 6 <= n && (code[i + 1] == 0x15 || code[i + 1] == 0x25) {
+                let disp = read_le_i32(code, i + 2) as i64;
+                let got_va = (site + 6).wrapping_add(disp as u64);
+                if is_non_exec_slot(img, got_va) {
+                    if let Some(dest) = img.read_u64_relocated(got_va) {
+                        if let Some(ci) = lookup(dest) {
+                            note_referrer(referrers, ci, caller_idx);
+                        }
+                    }
+                }
+            } else if (op == 0x48 || op == 0x4c)
+                && i + 7 <= n
+                && (code[i + 1] == 0x8d || code[i + 1] == 0x8b)
+                && (code[i + 2] & 0xc7) == 0x05
+            {
+                let disp = read_le_i32(code, i + 3) as i64;
+                let target = (site + 7).wrapping_add(disp as u64);
+                let resolved = if code[i + 1] == 0x8d {
+                    Some(target)
+                } else if is_non_exec_slot(img, target) {
+                    img.read_u64_relocated(target)
+                } else {
+                    None
+                };
+                if let Some(dest) = resolved {
+                    if let Some(ci) = lookup(dest) {
+                        note_referrer(referrers, ci, caller_idx);
+                    }
+                }
+            }
+        }
+    } else if img.arch == Arch::Aarch64 {
+        let mut adrp_regs: [u64; 32] = [0; 32];
+        for i in (0..code.len().saturating_sub(3)).step_by(4) {
+            let insn = read_le_u32(code, i);
+            let site = start_va + i as u64;
+            let top6 = insn >> 26;
+            if top6 == 0b100101 || top6 == 0b000101 {
+                let mut imm26 = (insn & 0x03ff_ffff) as i64;
+                if (imm26 & (1 << 25)) != 0 {
+                    imm26 -= 1 << 26;
+                }
+                let dest = site.wrapping_add((imm26 << 2) as u64);
+                if let Some(ci) = lookup(dest) {
+                    note_referrer(referrers, ci, caller_idx);
+                    if top6 == 0b000101 && len <= 16 && i <= 4 && ci != caller_idx {
+                        thunk_target = ci as u32;
+                    }
+                }
+            } else if (insn & 0x9f00_0000) == 0x9000_0000 {
+                let rd = (insn & 0x1f) as usize;
+                let immlo = ((insn >> 29) & 0x3) as i64;
+                let immhi = (((insn >> 5) & 0x7ffff) as i64) << 2;
+                let mut imm = immhi | immlo;
+                if (imm & (1 << 20)) != 0 {
+                    imm -= 1 << 21;
+                }
+                adrp_regs[rd] = (site & !0xfff).wrapping_add((imm << 12) as u64);
+            } else if (insn & 0xff80_0000) == 0x9100_0000 {
+                let rn = ((insn >> 5) & 0x1f) as usize;
+                let imm12 = ((insn >> 10) & 0xfff) as u64;
+                let shift = if ((insn >> 22) & 1) != 0 { 12 } else { 0 };
+                if adrp_regs[rn] != 0 {
+                    let dest = adrp_regs[rn].wrapping_add(imm12 << shift);
+                    if let Some(ci) = lookup(dest) {
+                        note_referrer(referrers, ci, caller_idx);
+                    }
+                }
+            } else if (insn & 0xffc0_0000) == 0xf940_0000 {
+                let rn = ((insn >> 5) & 0x1f) as usize;
+                let imm12 = ((insn >> 10) & 0xfff) as u64;
+                if adrp_regs[rn] != 0 {
+                    let got_va = adrp_regs[rn].wrapping_add(imm12 << 3);
+                    if is_non_exec_slot(img, got_va) {
+                        if let Some(dest) = img.read_u64_relocated(got_va) {
+                            if let Some(ci) = lookup(dest) {
+                                note_referrer(referrers, ci, caller_idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    thunk_target
 }
 
 fn parse_cie_fde_encoding(eh: &[u8], mut p: usize, end: usize) -> Option<u8> {
@@ -387,28 +586,6 @@ fn try_demangle_itanium_simple(raw: &str) -> Option<String> {
         Some(parts.join("::"))
     } else {
         None
-    }
-}
-
-fn sanitize_ident(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut prev_sep = false;
-    for c in s.chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c);
-            prev_sep = false;
-        } else if !prev_sep && !out.is_empty() {
-            out.push('_');
-            prev_sep = true;
-        }
-    }
-    while out.ends_with('_') {
-        out.pop();
-    }
-    if out.is_empty() {
-        "fn".to_string()
-    } else {
-        out
     }
 }
 

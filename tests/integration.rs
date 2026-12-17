@@ -1,6 +1,6 @@
 use diego::{
-    Arch, BinaryFormat, BinaryImage, CallGraph, FunctionIndex, IndexKind, IndexMode, XrefQuery,
-    detect_dispatch, diff_binaries, extract_rtti, extract_strings, find_xrefs,
+    Arch, BinaryFormat, BinaryImage, CallGraph, FunctionIndex, IndexKind, IndexMode, NameOrigin,
+    XrefQuery, detect_dispatch, diff_binaries, extract_rtti, extract_strings, find_xrefs,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,7 @@ struct GoFixtures {
     rust_stripped: PathBuf,
     rust_unstripped: PathBuf,
     rust_hermetic_large: PathBuf,
+    cpp_stripped: PathBuf,
 }
 
 fn fixtures() -> &'static GoFixtures {
@@ -211,11 +212,42 @@ fn direct_route_check(tag: &str, x: usize) -> usize {
 }
 
 #[inline(never)]
+fn exclusive_leaf(x: usize) -> usize {
+    (x.rotate_left(7) ^ 0x9e37_79b9).wrapping_mul(13)
+}
+
+#[inline(never)]
 fn inner_worker(x: usize) -> usize {
     if x == 0xdead_beef {
         panic!("RUST_PANIC_MARKER_4491");
     }
-    x.wrapping_mul(31).wrapping_add(7)
+    exclusive_leaf(x).wrapping_mul(31).wrapping_add(7)
+}
+
+trait Stage {
+    fn run_stage(&self, x: usize) -> usize;
+    fn finalize_stage(&self, x: usize) -> usize;
+}
+
+struct PipelineStage {
+    bias: usize,
+}
+
+impl Stage for PipelineStage {
+    #[inline(never)]
+    fn run_stage(&self, x: usize) -> usize {
+        x.wrapping_add(self.bias ^ 0x1234)
+    }
+
+    #[inline(never)]
+    fn finalize_stage(&self, x: usize) -> usize {
+        x.wrapping_mul(self.bias | 3)
+    }
+}
+
+#[inline(never)]
+fn run_dyn_stage(stage: &dyn Stage, x: usize) -> usize {
+    stage.run_stage(x) ^ stage.finalize_stage(x)
 }
 
 #[inline(never)]
@@ -226,7 +258,9 @@ fn outer_driver(n: usize) -> usize {
 fn main() {
     let arg0 = std::env::args().next().unwrap_or_default();
     let n = std::env::args().len();
-    let r = outer_driver(n) ^ direct_route_check(&arg0, n);
+    let st = PipelineStage { bias: n + 5 };
+    let dyn_ref: &dyn Stage = std::hint::black_box(&st);
+    let r = outer_driver(n) ^ direct_route_check(&arg0, n) ^ run_dyn_stage(dyn_ref, n);
     std::process::exit((r & 0x7f) as i32);
 }
 "#,
@@ -321,6 +355,57 @@ fn main() {
             ])
             .status();
 
+        let cpp_src = dir.join("sample_cpp.cpp");
+        let cpp_stripped = dir.join("sample_cpp_stripped");
+        fs::write(
+            &cpp_src,
+            r#"
+namespace codec {
+class FrameDecoder {
+public:
+    virtual ~FrameDecoder() = default;
+    virtual int decode_header(int x) = 0;
+    virtual int decode_payload(int x) = 0;
+};
+
+class BinaryFrameDecoder : public FrameDecoder {
+    int seed_;
+public:
+    explicit BinaryFrameDecoder(int s) : seed_(s) {}
+    __attribute__((noinline)) int decode_header(int x) override {
+        return (x * 37) ^ seed_;
+    }
+    __attribute__((noinline)) int decode_payload(int x) override {
+        return (x + 91) ^ (seed_ << 2);
+    }
+};
+}
+
+__attribute__((noinline)) int invoke_decoder(codec::FrameDecoder* d, int x) {
+    return d->decode_header(x) + d->decode_payload(x);
+}
+
+int main(int argc, char**) {
+    codec::BinaryFrameDecoder dec(argc + 11);
+    return invoke_decoder(&dec, argc) & 0x7f;
+}
+"#,
+        )
+        .unwrap();
+
+        let st_cpp = Command::new("g++")
+            .args([
+                "-O1",
+                "-s",
+                "-fasynchronous-unwind-tables",
+                cpp_src.to_str().unwrap(),
+                "-o",
+                cpp_stripped.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke g++");
+        assert!(st_cpp.success(), "g++ stripped build failed");
+
         GoFixtures {
             _dir: dir,
             elf_v1,
@@ -330,6 +415,7 @@ fn main() {
             rust_stripped,
             rust_unstripped,
             rust_hermetic_large,
+            cpp_stripped,
         }
     })
 }
@@ -682,5 +768,55 @@ fn static_dispatch_table_detection() {
         groups[0].entries.iter().all(|e| e.handler_va.is_some()),
         "expected resolved handler function VA for each dispatch table entry: {:?}",
         groups[0].entries
+    );
+}
+
+#[test]
+fn stripped_vtable_table_and_propagated_naming() {
+    let fx = fixtures();
+
+    // 1. Stripped C++ binary: Itanium RTTI vtable names (`codec::BinaryFrameDecoder`)
+    let cpp_img = BinaryImage::open(&fx.cpp_stripped, None).unwrap();
+    let cpp_idx = FunctionIndex::load(&cpp_img, IndexMode::EhFrame).unwrap();
+    assert!(
+        cpp_idx.functions.iter().any(|f| {
+            f.origin == NameOrigin::CppVtable
+                && f.name.contains("codec_BinaryFrameDecoder_vfn")
+        }),
+        "expected C++ RTTI vtable method naming on stripped C++ binary, got {:?}",
+        cpp_idx
+            .functions
+            .iter()
+            .map(|f| (&f.name, f.origin))
+            .collect::<Vec<_>>()
+    );
+
+    // 2. Stripped Rust binary: string-table handler names, Rust trait-object vtable names,
+    // and single-referrer exclusive callee propagation
+    let rs_img = BinaryImage::open(&fx.rust_stripped, None).unwrap();
+    let rs_idx = FunctionIndex::load(&rs_img, IndexMode::EhFrame).unwrap();
+
+    for expected_table_hint in ["cmd_alpha", "cmd_beta", "cmd_gamma", "cmd_delta"] {
+        assert!(
+            rs_idx.functions.iter().any(|f| {
+                f.origin == NameOrigin::StringTable && f.name.ends_with(expected_table_hint)
+            }),
+            "expected StringTable-named handler ending with {expected_table_hint}"
+        );
+    }
+
+    assert!(
+        rs_idx
+            .functions
+            .iter()
+            .any(|f| f.origin == NameOrigin::RustVtable && f.name.contains("__vt_")),
+        "expected Rust trait-object vtable method naming on stripped Rust binary"
+    );
+
+    assert!(
+        rs_idx.functions.iter().any(|f| {
+            f.origin == NameOrigin::Propagated && f.name.ends_with("__sample_rust__callee")
+        }),
+        "expected single-caller propagation (`__sample_rust__callee`) on exclusive_leaf"
     );
 }
