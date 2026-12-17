@@ -16,6 +16,57 @@ pub struct MappedSegment {
     pub executable: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataRange {
+    pub vaddr: u64,
+    pub offset: usize,
+    pub size: usize,
+    pub writable: bool,
+}
+
+pub struct RelocatedWords<'a> {
+    base_va: u64,
+    bytes: &'a [u8],
+    patched: Option<(Vec<u64>, Vec<bool>)>,
+    fixed_ptr_flags: Option<Vec<bool>>,
+}
+
+impl<'a> RelocatedWords<'a> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.bytes.len() / 8
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn va(&self, k: usize) -> u64 {
+        self.base_va + (k as u64) * 8
+    }
+
+    #[inline]
+    pub fn word(&self, k: usize) -> u64 {
+        match &self.patched {
+            Some((words, _)) => words[k],
+            None => read_le_u64(self.bytes, 8 * k),
+        }
+    }
+
+    #[inline]
+    pub fn is_ptr(&self, k: usize) -> bool {
+        if let Some((_, rel)) = &self.patched {
+            rel[k]
+        } else if let Some(flags) = &self.fixed_ptr_flags {
+            flags[k]
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SectionInfo {
     pub name: String,
@@ -49,6 +100,7 @@ pub struct BinaryImage {
     sections_by_name: HashMap<String, usize>,
     elf_relas: Vec<ElfRelaTable>,
     pub symbols: HashMap<u64, String>,
+    data_ranges_buf: Vec<DataRange>,
 }
 
 impl BinaryImage {
@@ -82,6 +134,43 @@ impl BinaryImage {
     #[inline]
     pub fn data(&self) -> &[u8] {
         &self.mmap[self.slice_offset..self.slice_offset + self.slice_len]
+    }
+
+    pub fn is_exec_va(&self, _va: u64) -> bool {
+        false
+    }
+
+    pub fn is_data_va(&self, _va: u64, _min_bytes: usize) -> bool {
+        false
+    }
+
+    pub fn is_rodata_va(&self, _va: u64) -> bool {
+        false
+    }
+
+    pub fn data_ranges(&self) -> &[DataRange] {
+        &self.data_ranges_buf
+    }
+
+    pub fn range_bytes<'a>(&'a self, range: &DataRange) -> Option<&'a [u8]> {
+        if range.size == 0 {
+            return None;
+        }
+        let d = self.data();
+        let end = range.offset.checked_add(range.size)?;
+        (end <= d.len()).then(|| &d[range.offset..end])
+    }
+
+    pub fn relocated_words<'a>(&'a self, _range: &DataRange) -> Option<RelocatedWords<'a>> {
+        let _ = (
+            &RelocatedWords {
+                base_va: 0,
+                bytes: &[],
+                patched: None,
+                fixed_ptr_flags: None,
+            },
+        );
+        None
     }
 
     pub fn section(&self, name: &str) -> Option<&SectionInfo> {
@@ -455,6 +544,7 @@ impl BinaryImage {
             sections_by_name,
             elf_relas,
             symbols,
+            data_ranges_buf: Vec::new(),
         })
     }
 
@@ -580,6 +670,7 @@ impl BinaryImage {
             sections_by_name,
             elf_relas: Vec::new(),
             symbols,
+            data_ranges_buf: Vec::new(),
         })
     }
 
@@ -673,6 +764,7 @@ impl BinaryImage {
             sections_by_name,
             elf_relas: Vec::new(),
             symbols: HashMap::new(),
+            data_ranges_buf: Vec::new(),
         })
     }
 }

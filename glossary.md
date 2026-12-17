@@ -11,3 +11,5 @@
 - **Dispatch table**: A run of fixed-stride data rows, each pairing a printable key string with a pointer to a recovered function start.
 - **Router**: A function that loads five or more distinct key strings sharing one prefix family (`x/a`, `x/b`, ...), typically a string-switch dispatcher.
 - **`NameOrigin`**: Evidence source backing a recovered function name (`symbol`, `metadata`, `cpp_vtable`, `string_table`, `panic_location`, `rust_vtable`, `propagated`, or `none`).
+- **`DataRange`**: A mapped, file-backed, non-executable virtual address interval `[vaddr, vaddr + size)` indexed on `BinaryImage` (from non-executable allocated sections when section headers exist, excluding unwind/relocation/symbol tables, or from non-executable load segments when section headers are stripped).
+- **`CodeRef`**: A decoded instruction-level control or memory reference (`DirectCall`, `TailJump`, `GotCall`, `GotJump`, `AddrLoad`, `MemLoad`) emitted along true instruction boundaries by `isa::visit_code_refs`.
