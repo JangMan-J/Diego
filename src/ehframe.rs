@@ -1,9 +1,10 @@
 use crate::image::{BinaryImage, read_cstr, read_le_i32, read_le_i64, read_le_u16, read_le_u32, read_le_u64};
+use crate::isa::{CodeRefKind, detect_thunk_target, visit_code_refs};
 use crate::names::{
     MULTI_REFERRER, collect_data_names, finalize_vtables, note_referrer, propagate_names,
     sanitize_ident,
 };
-use crate::{Arch, FunctionEntry, FunctionIndex, IndexKind, NameOrigin};
+use crate::{FunctionEntry, FunctionIndex, IndexKind, NameOrigin};
 use anyhow::{Result, bail};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -125,13 +126,15 @@ pub fn load_ehframe_index(img: &BinaryImage) -> Result<FunctionIndex> {
         .par_iter()
         .enumerate()
         .map(|(caller_idx, &(start_va, end_va))| {
-            let anchor = if !rust_anchors.is_empty() {
-                find_referenced_rust_anchor(img, start_va, end_va, &rust_anchors)
-            } else {
-                None
-            };
-            let thunk_target =
-                scan_referrers_and_thunk(img, start_va, end_va, caller_idx, &starts, &referrers);
+            let (anchor, thunk_target) = analyze_fde_code(
+                img,
+                start_va,
+                end_va,
+                caller_idx,
+                &starts,
+                &referrers,
+                &rust_anchors,
+            );
 
             let source = anchor
                 .as_ref()
@@ -205,17 +208,18 @@ pub fn load_ehframe_index(img: &BinaryImage) -> Result<FunctionIndex> {
     })
 }
 
-fn scan_referrers_and_thunk(
+fn analyze_fde_code(
     img: &BinaryImage,
     start_va: u64,
     end_va: u64,
     caller_idx: usize,
     starts: &[u64],
     referrers: &[AtomicU32],
-) -> u32 {
+    rust_anchors: &HashMap<u64, SourceAnchor>,
+) -> (Option<SourceAnchor>, u32) {
     let len = end_va.saturating_sub(start_va) as usize;
     let Some(code) = img.slice_at_va(start_va, len) else {
-        return u32::MAX;
+        return (None, u32::MAX);
     };
     let lo = starts.first().copied().unwrap_or(0);
     let hi = starts.last().copied().unwrap_or(0);
@@ -227,142 +231,43 @@ fn scan_referrers_and_thunk(
         }
     };
 
-    let mut thunk_target = u32::MAX;
+    let thunk_target = detect_thunk_target(img, start_va, code)
+        .and_then(&lookup)
+        .filter(|&ti| ti != caller_idx)
+        .map(|ti| ti as u32)
+        .unwrap_or(u32::MAX);
 
-    if img.arch == Arch::X86_64 {
-        // Check leading thunk pattern (optional `endbr64` f3 0f 1e fa, then unconditional `jmp`)
-        if len <= 24 {
-            let p = if code.starts_with(&[0xf3, 0x0f, 0x1e, 0xfa])
-                || code.starts_with(&[0xf3, 0x0f, 0x1e, 0xfb])
+    let mut anchor: Option<SourceAnchor> = None;
+    let check_anchors = !rust_anchors.is_empty();
+
+    visit_code_refs(img, start_va, code, |cr| {
+        let callee_va = match cr.kind {
+            CodeRefKind::DirectCall
+            | CodeRefKind::TailJump
+            | CodeRefKind::GotCall
+            | CodeRefKind::GotJump
+            | CodeRefKind::AddrLoad => Some(cr.target_va),
+            CodeRefKind::MemLoad => cr.deref_va,
+        };
+        if let Some(dest) = callee_va {
+            if let Some(ci) = lookup(dest) {
+                note_referrer(referrers, ci, caller_idx);
+            }
+        }
+        if check_anchors
+            && anchor.is_none()
+            && matches!(cr.kind, CodeRefKind::AddrLoad | CodeRefKind::MemLoad)
+        {
+            if let Some(a) = rust_anchors
+                .get(&cr.target_va)
+                .or_else(|| cr.deref_va.and_then(|d| rust_anchors.get(&d)))
             {
-                4
-            } else {
-                0
-            };
-            let rem = &code[p..];
-            let pc = start_va + p as u64;
-            let dest = if rem.first() == Some(&0xe9) && rem.len() >= 5 {
-                let disp = read_le_i32(rem, 1) as i64;
-                Some((pc + 5).wrapping_add(disp as u64))
-            } else if rem.first() == Some(&0xeb) && rem.len() >= 2 {
-                let disp = (rem[1] as i8) as i64;
-                Some((pc + 2).wrapping_add(disp as u64))
-            } else if rem.len() >= 6 && rem[0] == 0xff && rem[1] == 0x25 {
-                let disp = read_le_i32(rem, 2) as i64;
-                let got_va = (pc + 6).wrapping_add(disp as u64);
-                if img.is_data_va(got_va, 8) {
-                    img.read_u64_relocated(got_va)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            if let Some(d) = dest {
-                if let Some(ti) = lookup(d) {
-                    if ti != caller_idx {
-                        thunk_target = ti as u32;
-                    }
-                }
+                anchor = Some(a.clone());
             }
         }
+    });
 
-        let n = code.len();
-        for i in 0..n.saturating_sub(4) {
-            let op = code[i];
-            let site = start_va + i as u64;
-            if (op == 0xe8 || op == 0xe9) && i + 5 <= n {
-                let disp = read_le_i32(code, i + 1) as i64;
-                let dest = (site + 5).wrapping_add(disp as u64);
-                if let Some(ci) = lookup(dest) {
-                    note_referrer(referrers, ci, caller_idx);
-                }
-            } else if op == 0xff && i + 6 <= n && (code[i + 1] == 0x15 || code[i + 1] == 0x25) {
-                let disp = read_le_i32(code, i + 2) as i64;
-                let got_va = (site + 6).wrapping_add(disp as u64);
-                if img.is_data_va(got_va, 8) {
-                    if let Some(dest) = img.read_u64_relocated(got_va) {
-                        if let Some(ci) = lookup(dest) {
-                            note_referrer(referrers, ci, caller_idx);
-                        }
-                    }
-                }
-            } else if (op == 0x48 || op == 0x4c)
-                && i + 7 <= n
-                && (code[i + 1] == 0x8d || code[i + 1] == 0x8b)
-                && (code[i + 2] & 0xc7) == 0x05
-            {
-                let disp = read_le_i32(code, i + 3) as i64;
-                let target = (site + 7).wrapping_add(disp as u64);
-                let resolved = if code[i + 1] == 0x8d {
-                    Some(target)
-                } else if img.is_data_va(target, 8) {
-                    img.read_u64_relocated(target)
-                } else {
-                    None
-                };
-                if let Some(dest) = resolved {
-                    if let Some(ci) = lookup(dest) {
-                        note_referrer(referrers, ci, caller_idx);
-                    }
-                }
-            }
-        }
-    } else if img.arch == Arch::Aarch64 {
-        let mut adrp_regs: [u64; 32] = [0; 32];
-        for i in (0..code.len().saturating_sub(3)).step_by(4) {
-            let insn = read_le_u32(code, i);
-            let site = start_va + i as u64;
-            let top6 = insn >> 26;
-            if top6 == 0b100101 || top6 == 0b000101 {
-                let mut imm26 = (insn & 0x03ff_ffff) as i64;
-                if (imm26 & (1 << 25)) != 0 {
-                    imm26 -= 1 << 26;
-                }
-                let dest = site.wrapping_add((imm26 << 2) as u64);
-                if let Some(ci) = lookup(dest) {
-                    note_referrer(referrers, ci, caller_idx);
-                    if top6 == 0b000101 && len <= 16 && i <= 4 && ci != caller_idx {
-                        thunk_target = ci as u32;
-                    }
-                }
-            } else if (insn & 0x9f00_0000) == 0x9000_0000 {
-                let rd = (insn & 0x1f) as usize;
-                let immlo = ((insn >> 29) & 0x3) as i64;
-                let immhi = (((insn >> 5) & 0x7ffff) as i64) << 2;
-                let mut imm = immhi | immlo;
-                if (imm & (1 << 20)) != 0 {
-                    imm -= 1 << 21;
-                }
-                adrp_regs[rd] = (site & !0xfff).wrapping_add((imm << 12) as u64);
-            } else if (insn & 0xff80_0000) == 0x9100_0000 {
-                let rn = ((insn >> 5) & 0x1f) as usize;
-                let imm12 = ((insn >> 10) & 0xfff) as u64;
-                let shift = if ((insn >> 22) & 1) != 0 { 12 } else { 0 };
-                if adrp_regs[rn] != 0 {
-                    let dest = adrp_regs[rn].wrapping_add(imm12 << shift);
-                    if let Some(ci) = lookup(dest) {
-                        note_referrer(referrers, ci, caller_idx);
-                    }
-                }
-            } else if (insn & 0xffc0_0000) == 0xf940_0000 {
-                let rn = ((insn >> 5) & 0x1f) as usize;
-                let imm12 = ((insn >> 10) & 0xfff) as u64;
-                if adrp_regs[rn] != 0 {
-                    let got_va = adrp_regs[rn].wrapping_add(imm12 << 3);
-                    if img.is_data_va(got_va, 8) {
-                        if let Some(dest) = img.read_u64_relocated(got_va) {
-                            if let Some(ci) = lookup(dest) {
-                                note_referrer(referrers, ci, caller_idx);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    thunk_target
+    (anchor, thunk_target)
 }
 
 fn parse_cie_fde_encoding(eh: &[u8], mut p: usize, end: usize) -> Option<u8> {
@@ -785,95 +690,4 @@ fn is_rust_source_path(fbytes: &[u8]) -> bool {
     fbytes.iter().all(|&c| {
         c.is_ascii_alphanumeric() || matches!(c, b'/' | b'\\' | b'.' | b'_' | b'-' | b'@' | b':')
     })
-}
-
-fn find_referenced_rust_anchor(
-    img: &BinaryImage,
-    start_va: u64,
-    end_va: u64,
-    anchors: &HashMap<u64, SourceAnchor>,
-) -> Option<SourceAnchor> {
-    let len = (end_va.saturating_sub(start_va) as usize).min(65536);
-    let code = img.slice_at_va(start_va, len)?;
-    if img.arch == Arch::X86_64 {
-        for i in 0..code.len().saturating_sub(4) {
-            let b0 = code[i];
-            if i + 7 <= code.len()
-                && (b0 == 0x48 || b0 == 0x4c)
-                && (code[i + 1] == 0x8d || code[i + 1] == 0x8b)
-                && (code[i + 2] & 0xc7) == 0x05
-            {
-                let disp = read_le_i32(code, i + 3) as i64;
-                let target = (start_va + i as u64 + 7).wrapping_add(disp as u64);
-                if let Some(a) = anchors.get(&target) {
-                    return Some(a.clone());
-                }
-            } else if i + 6 <= code.len() && b0 == 0x8b && (code[i + 1] & 0xc7) == 0x05 {
-                let disp = read_le_i32(code, i + 2) as i64;
-                let target = (start_va + i as u64 + 6).wrapping_add(disp as u64);
-                if let Some(a) = anchors.get(&target) {
-                    return Some(a.clone());
-                }
-            } else if i + 7 <= code.len() && (b0 == 0x80 || b0 == 0x83) && code[i + 1] == 0x3d {
-                let disp = read_le_i32(code, i + 2) as i64;
-                let target = (start_va + i as u64 + 7).wrapping_add(disp as u64);
-                if let Some(a) = anchors.get(&target) {
-                    return Some(a.clone());
-                }
-            } else if !img.is_pie && (0xb8..=0xbf).contains(&b0) && i + 5 <= code.len() {
-                let target = read_le_u32(code, i + 1) as u64;
-                if let Some(a) = anchors.get(&target) {
-                    return Some(a.clone());
-                }
-            } else if !img.is_pie
-                && (b0 == 0x48 || b0 == 0x49)
-                && i + 7 <= code.len()
-                && code[i + 1] == 0xc7
-                && (0xc0..=0xc7).contains(&code[i + 2])
-            {
-                let target = read_le_i32(code, i + 3) as i64 as u64;
-                if let Some(a) = anchors.get(&target) {
-                    return Some(a.clone());
-                }
-            }
-        }
-    } else if img.arch == Arch::Aarch64 {
-        let mut last_adrp: [u64; 32] = [0; 32];
-        for i in (0..code.len().saturating_sub(3)).step_by(4) {
-            let insn = read_le_u32(code, i);
-            let pc = start_va + i as u64;
-            if (insn & 0x9f00_0000) == 0x9000_0000 {
-                let rd = (insn & 0x1f) as usize;
-                let immlo = ((insn >> 29) & 0x3) as i64;
-                let immhi = (((insn >> 5) & 0x7ffff) as i64) << 2;
-                let mut imm = immhi | immlo;
-                if (imm & (1 << 20)) != 0 {
-                    imm -= 1 << 21;
-                }
-                last_adrp[rd] = (pc & !0xfff).wrapping_add((imm << 12) as u64);
-            } else if (insn & 0xff80_0000) == 0x9100_0000 {
-                let rn = ((insn >> 5) & 0x1f) as usize;
-                let imm12 = ((insn >> 10) & 0xfff) as u64;
-                let shift = if ((insn >> 22) & 1) != 0 { 12 } else { 0 };
-                let base = last_adrp[rn];
-                if base != 0 {
-                    let target = base.wrapping_add(imm12 << shift);
-                    if let Some(a) = anchors.get(&target) {
-                        return Some(a.clone());
-                    }
-                }
-            } else if (insn & 0xffc0_0000) == 0xf940_0000 {
-                let rn = ((insn >> 5) & 0x1f) as usize;
-                let imm12 = ((insn >> 10) & 0xfff) as u64;
-                let base = last_adrp[rn];
-                if base != 0 {
-                    let target = base.wrapping_add(imm12 << 3);
-                    if let Some(a) = anchors.get(&target) {
-                        return Some(a.clone());
-                    }
-                }
-            }
-        }
-    }
-    None
 }

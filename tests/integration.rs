@@ -1,8 +1,8 @@
 use diego::{
-    Arch, BinaryFormat, BinaryImage, CallGraph, DisasmSyntax, FunctionIndex, IndexKind, IndexMode,
-    NameOrigin, VtableKind, XrefKind, XrefQuery, build_ghidra_enrichment, detect_dispatch,
-    diff_binaries, disassemble_function, extract_rtti, extract_strings, extract_vtables,
-    find_xrefs,
+    Arch, BinaryFormat, BinaryImage, CallGraph, CodeRef, CodeRefKind, DisasmSyntax, FunctionIndex,
+    IndexKind, IndexMode, NameOrigin, VtableKind, XrefKind, XrefQuery, build_ghidra_enrichment,
+    detect_dispatch, detect_thunk_target, diff_binaries, disassemble_function, extract_rtti,
+    extract_strings, extract_vtables, find_xrefs, visit_code_refs,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1084,4 +1084,238 @@ fn binary_image_region_and_relocated_word_invariants() {
     );
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn isa_code_ref_walker_and_instruction_boundary_accuracy() {
+    let fx = fixtures();
+
+    // 1. x86_64: instruction-boundary decoding ignores fake opcodes embedded inside immediates
+    // and classifies DirectCall, GotCall, AddrLoad, MemLoad (with deref_va), and TailJump.
+    let cpp_img = BinaryImage::open(&fx.cpp_stripped, None).unwrap();
+    let cpp_idx = FunctionIndex::load(&cpp_img, IndexMode::EhFrame).unwrap();
+    let fn_target = cpp_idx.functions[0].start_va;
+    let rodata_va = cpp_img.section(".rodata").unwrap().vaddr;
+
+    let (got_slot_va, got_dest) = cpp_img
+        .data_ranges()
+        .iter()
+        .find_map(|dr| {
+            let rw = cpp_img.relocated_words(dr)?;
+            (0..rw.len()).find_map(|k| rw.is_ptr(k).then(|| (rw.va(k), rw.word(k))))
+        })
+        .expect("find relocated pointer slot in cpp_stripped");
+
+    let base_va = 0x10_0000u64;
+    let mut x86_code: Vec<u8> = Vec::new();
+
+    // 0x10_0000 (10 bytes): `movabs rax, imm64` whose immediate embeds `0xe8 <disp32 to fn_target>`
+    let fake_call_site = base_va + 2;
+    let fake_disp = (fn_target as i64 - (fake_call_site as i64 + 5)) as i32;
+    x86_code.extend_from_slice(&[0x48, 0xb8, 0xe8]);
+    x86_code.extend_from_slice(&fake_disp.to_le_bytes());
+    x86_code.extend_from_slice(&[0x90, 0x90, 0x90]);
+    assert_eq!(x86_code.len(), 10);
+
+    // 0x10_000a (5 bytes): `call rel32` -> fn_target
+    let call_site = base_va + x86_code.len() as u64;
+    let call_disp = (fn_target as i64 - (call_site as i64 + 5)) as i32;
+    x86_code.push(0xe8);
+    x86_code.extend_from_slice(&call_disp.to_le_bytes());
+
+    // 0x10_000f (6 bytes): `call qword ptr [rip + disp32]` -> got_slot_va (derefs to got_dest)
+    let got_call_site = base_va + x86_code.len() as u64;
+    let got_call_disp = (got_slot_va as i64 - (got_call_site as i64 + 6)) as i32;
+    x86_code.extend_from_slice(&[0xff, 0x15]);
+    x86_code.extend_from_slice(&got_call_disp.to_le_bytes());
+
+    // 0x10_0015 (7 bytes): `lea r12, [rip + disp32]` -> rodata_va
+    let lea_site = base_va + x86_code.len() as u64;
+    let lea_disp = (rodata_va as i64 - (lea_site as i64 + 7)) as i32;
+    x86_code.extend_from_slice(&[0x4c, 0x8d, 0x25]);
+    x86_code.extend_from_slice(&lea_disp.to_le_bytes());
+
+    // 0x10_001c (7 bytes): `mov rax, qword ptr [rip + disp32]` -> got_slot_va
+    let mov_site = base_va + x86_code.len() as u64;
+    let mov_disp = (got_slot_va as i64 - (mov_site as i64 + 7)) as i32;
+    x86_code.extend_from_slice(&[0x48, 0x8b, 0x05]);
+    x86_code.extend_from_slice(&mov_disp.to_le_bytes());
+
+    // 0x10_0023 (7 bytes): `cmp byte ptr [rip + disp32], 0` -> rodata_va
+    let cmp_site = base_va + x86_code.len() as u64;
+    let cmp_disp = (rodata_va as i64 - (cmp_site as i64 + 7)) as i32;
+    x86_code.extend_from_slice(&[0x80, 0x3d]);
+    x86_code.extend_from_slice(&cmp_disp.to_le_bytes());
+    x86_code.push(0x00);
+
+    // 0x10_002a (5 bytes): `jmp rel32` -> fn_target
+    let jmp_site = base_va + x86_code.len() as u64;
+    let jmp_disp = (fn_target as i64 - (jmp_site as i64 + 5)) as i32;
+    x86_code.push(0xe9);
+    x86_code.extend_from_slice(&jmp_disp.to_le_bytes());
+
+    let mut refs: Vec<CodeRef> = Vec::new();
+    visit_code_refs(&cpp_img, base_va, &x86_code, |cr| refs.push(cr));
+
+    assert!(
+        !refs.iter().any(|r| r.site_va == fake_call_site),
+        "embedded 0xe8 inside movabs immediate falsely decoded as a call: {refs:?}"
+    );
+    assert_eq!(
+        refs,
+        vec![
+            CodeRef {
+                site_va: call_site,
+                target_va: fn_target,
+                via_va: None,
+                deref_va: None,
+                kind: CodeRefKind::DirectCall,
+            },
+            CodeRef {
+                site_va: got_call_site,
+                target_va: got_dest,
+                via_va: Some(got_slot_va),
+                deref_va: None,
+                kind: CodeRefKind::GotCall,
+            },
+            CodeRef {
+                site_va: lea_site,
+                target_va: rodata_va,
+                via_va: None,
+                deref_va: None,
+                kind: CodeRefKind::AddrLoad,
+            },
+            CodeRef {
+                site_va: mov_site,
+                target_va: got_slot_va,
+                via_va: None,
+                deref_va: Some(got_dest),
+                kind: CodeRefKind::MemLoad,
+            },
+            CodeRef {
+                site_va: cmp_site,
+                target_va: rodata_va,
+                via_va: None,
+                deref_va: cpp_img.read_u64_relocated(rodata_va),
+                kind: CodeRefKind::MemLoad,
+            },
+            CodeRef {
+                site_va: jmp_site,
+                target_va: fn_target,
+                via_va: None,
+                deref_va: None,
+                kind: CodeRefKind::TailJump,
+            },
+        ]
+    );
+
+    // x86_64 thunk detection (`endbr64; jmp rel32` and `endbr64; jmp [rip + disp32]`)
+    let mut x86_thunk1 = vec![0xf3, 0x0f, 0x1e, 0xfa, 0xe9];
+    let td1 = (fn_target as i64 - ((base_va + 9) as i64)) as i32;
+    x86_thunk1.extend_from_slice(&td1.to_le_bytes());
+    assert_eq!(detect_thunk_target(&cpp_img, base_va, &x86_thunk1), Some(fn_target));
+
+    let mut x86_thunk2 = vec![0xf3, 0x0f, 0x1e, 0xfa, 0xff, 0x25];
+    let td2 = (got_slot_va as i64 - ((base_va + 10) as i64)) as i32;
+    x86_thunk2.extend_from_slice(&td2.to_le_bytes());
+    assert_eq!(detect_thunk_target(&cpp_img, base_va, &x86_thunk2), Some(got_dest));
+
+    // 2. aarch64: BL, ADRP+ADD, ADRP+LDR (with clobber of base register preventing stale ADD), B, and BTI+B thunk
+    let arm_img = BinaryImage::open(&fx.macho_arm64, None).unwrap();
+    let arm_idx = FunctionIndex::load(&arm_img, IndexMode::Go).unwrap();
+    let arm_fn_va = arm_idx
+        .functions
+        .iter()
+        .find(|f| f.name == "main.UnchangedHelper")
+        .unwrap()
+        .start_va;
+    let arm_ro_dr = arm_img
+        .data_ranges()
+        .iter()
+        .copied()
+        .find(|dr| dr.size >= 32)
+        .expect("arm64 data range");
+    let arm_ro_va = (arm_ro_dr.vaddr + 8) & !7;
+    let arm_slot_va = (arm_ro_dr.vaddr + 16) & !7;
+    let arm_slot_deref = arm_img.read_u64_relocated(arm_slot_va);
+
+    let enc_bl = |pc: u64, dst: u64| -> u32 {
+        let imm26 = (((dst as i64 - pc as i64) >> 2) as u32) & 0x03ff_ffff;
+        0x9400_0000 | imm26
+    };
+    let enc_b = |pc: u64, dst: u64| -> u32 {
+        let imm26 = (((dst as i64 - pc as i64) >> 2) as u32) & 0x03ff_ffff;
+        0x1400_0000 | imm26
+    };
+    let enc_adrp = |pc: u64, rd: u32, dst: u64| -> u32 {
+        let page_delta = ((dst as i64 & !0xfff) - (pc as i64 & !0xfff)) >> 12;
+        let immlo = ((page_delta as u32) & 0x3) << 29;
+        let immhi = (((page_delta as u32) >> 2) & 0x7ffff) << 5;
+        0x9000_0000 | immlo | immhi | (rd & 0x1f)
+    };
+    let enc_add = |rd: u32, rn: u32, imm12: u32| -> u32 {
+        0x9100_0000 | ((imm12 & 0xfff) << 10) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+    };
+    let enc_ldr64 = |rd: u32, rn: u32, byte_off: u32| -> u32 {
+        0xf940_0000 | (((byte_off >> 3) & 0xfff) << 10) | ((rn & 0x1f) << 5) | (rd & 0x1f)
+    };
+
+    let arm_base = arm_fn_va & !0xfff;
+    let words: [u32; 7] = [
+        enc_bl(arm_base, arm_fn_va),
+        enc_adrp(arm_base + 4, 8, arm_ro_va),
+        enc_add(9, 8, (arm_ro_va & 0xfff) as u32),
+        enc_adrp(arm_base + 12, 10, arm_slot_va),
+        enc_ldr64(10, 10, (arm_slot_va & 0xfff) as u32), // clobbers x10!
+        enc_add(10, 10, 4), // arithmetic on loaded value in x10, NOT an address load
+        enc_b(arm_base + 24, arm_fn_va),
+    ];
+    let mut arm_code = Vec::with_capacity(words.len() * 4);
+    for w in words {
+        arm_code.extend_from_slice(&w.to_le_bytes());
+    }
+
+    let mut arm_refs = Vec::new();
+    visit_code_refs(&arm_img, arm_base, &arm_code, |cr| arm_refs.push(cr));
+    assert_eq!(
+        arm_refs,
+        vec![
+            CodeRef {
+                site_va: arm_base,
+                target_va: arm_fn_va,
+                via_va: None,
+                deref_va: None,
+                kind: CodeRefKind::DirectCall,
+            },
+            CodeRef {
+                site_va: arm_base + 8,
+                target_va: arm_ro_va,
+                via_va: None,
+                deref_va: None,
+                kind: CodeRefKind::AddrLoad,
+            },
+            CodeRef {
+                site_va: arm_base + 16,
+                target_va: arm_slot_va,
+                via_va: None,
+                deref_va: arm_slot_deref,
+                kind: CodeRefKind::MemLoad,
+            },
+            CodeRef {
+                site_va: arm_base + 24,
+                target_va: arm_fn_va,
+                via_va: None,
+                deref_va: None,
+                kind: CodeRefKind::TailJump,
+            },
+        ]
+    );
+
+    let mut arm_thunk = Vec::new();
+    arm_thunk.extend_from_slice(&0xd503_245fu32.to_le_bytes()); // BTI c
+    arm_thunk.extend_from_slice(&enc_b(arm_base + 4, arm_fn_va).to_le_bytes());
+    assert_eq!(
+        detect_thunk_target(&arm_img, arm_base, &arm_thunk),
+        Some(arm_fn_va)
+    );
 }

@@ -1,4 +1,5 @@
-use crate::image::{BinaryImage, read_le_i32, read_le_u32};
+use crate::image::BinaryImage;
+use crate::isa::{CodeRefKind, visit_code_refs};
 use crate::names::{VtableKind, extract_vtables, sanitize_ident};
 use crate::rtti::{extract_rtti, extract_strings, render_c_structs};
 use crate::{Arch, FunctionEntry, FunctionIndex, GoTypeInfo, IndexKind};
@@ -43,8 +44,8 @@ pub fn build_ghidra_enrichment(
     disasm_targets: &[FunctionEntry],
     with_rtti: bool,
 ) -> GhidraEnrichment {
-    let (callees, closure_refs, got_labels) =
-        discover_local_callees_and_refs(img, idx, disasm_targets);
+    let (callees, closure_refs, got_labels, ref_data_vas) =
+        scan_target_code_refs(img, idx, disasm_targets);
     let disasm_set: HashSet<u64> = disasm_targets.iter().map(|f| f.start_va).collect();
 
     let mut seen_label_vas: HashSet<u64> = HashSet::new();
@@ -71,7 +72,6 @@ pub fn build_ghidra_enrichment(
     }
 
     let mut structs_c = String::new();
-    let ref_data_vas = collect_referenced_data_vas(img, disasm_targets);
 
     if with_rtti && idx.kind == IndexKind::GoPclntab {
         if let Ok(rtti) = extract_rtti(img, idx) {
@@ -344,56 +344,6 @@ pub fn run_ghidra_job(
     Ok(report)
 }
 
-fn collect_referenced_data_vas(img: &BinaryImage, targets: &[FunctionEntry]) -> HashSet<u64> {
-    let mut out = HashSet::new();
-    for f in targets {
-        let Some(code) = img.slice_at_va(f.start_va, f.size() as usize) else {
-            continue;
-        };
-        let base = f.start_va;
-        if img.arch == Arch::X86_64 {
-            let n = code.len();
-            for i in 0..n.saturating_sub(5) {
-                let has_rex = (0x40..=0x4f).contains(&code[i]);
-                let op_pos = if has_rex { i + 1 } else { i };
-                if op_pos + 6 <= n {
-                    let opc = code[op_pos];
-                    let modrm = code[op_pos + 1];
-                    if matches!(opc, 0x8d | 0x8b | 0x3b | 0x39) && (modrm & 0xc7) == 0x05 {
-                        let disp = read_le_i32(code, op_pos + 2) as i64;
-                        let dest = (base + (op_pos + 6) as u64).wrapping_add(disp as u64);
-                        out.insert(dest);
-                    }
-                }
-            }
-        } else if img.arch == Arch::Aarch64 {
-            let mut adrp_regs = [0u64; 32];
-            for i in (0..code.len().saturating_sub(3)).step_by(4) {
-                let insn = read_le_u32(code, i);
-                let pc = base + i as u64;
-                if (insn & 0x9f00_0000) == 0x9000_0000 {
-                    let rd = (insn & 0x1f) as usize;
-                    let immlo = ((insn >> 29) & 0x3) as i64;
-                    let immhi = (((insn >> 5) & 0x7ffff) as i64) << 2;
-                    let mut imm = immhi | immlo;
-                    if (imm & (1 << 20)) != 0 {
-                        imm -= 1 << 21;
-                    }
-                    adrp_regs[rd] = (pc & !0xfff).wrapping_add((imm << 12) as u64);
-                } else if (insn & 0xff80_0000) == 0x9100_0000 {
-                    let rn = ((insn >> 5) & 0x1f) as usize;
-                    let imm12 = ((insn >> 10) & 0xfff) as u64;
-                    let shift = if ((insn >> 22) & 1) != 0 { 12 } else { 0 };
-                    if adrp_regs[rn] != 0 {
-                        out.insert(adrp_regs[rn].wrapping_add(imm12 << shift));
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
 fn select_relevant_structs(all_types: &[GoTypeInfo], targets: &[FunctionEntry]) -> Vec<GoTypeInfo> {
     if targets.is_empty() {
         return all_types
@@ -423,130 +373,79 @@ fn select_relevant_structs(all_types: &[GoTypeInfo], targets: &[FunctionEntry]) 
         .collect()
 }
 
-fn discover_local_callees_and_refs(
+fn scan_target_code_refs(
     img: &BinaryImage,
     idx: &FunctionIndex,
     targets: &[FunctionEntry],
-) -> (Vec<FunctionEntry>, Vec<FunctionEntry>, Vec<(u64, String)>) {
+) -> (
+    Vec<FunctionEntry>,
+    Vec<FunctionEntry>,
+    Vec<(u64, String)>,
+    HashSet<u64>,
+) {
     let by_entry: HashMap<u64, &FunctionEntry> =
         idx.functions.iter().map(|f| (f.start_va, f)).collect();
     let target_set: HashSet<u64> = targets.iter().map(|f| f.start_va).collect();
     let mut callees: HashMap<u64, FunctionEntry> = HashMap::new();
     let mut refs: HashMap<u64, FunctionEntry> = HashMap::new();
     let mut got_labels: HashMap<u64, String> = HashMap::new();
+    let mut ref_data_vas: HashSet<u64> = HashSet::new();
 
     for fn_entry in targets {
         let Some(code) = img.slice_at_va(fn_entry.start_va, fn_entry.size() as usize) else {
             continue;
         };
-        let base_va = fn_entry.start_va;
-        if img.arch == Arch::X86_64 {
-            let n = code.len();
-            for i in 0..n.saturating_sub(4) {
-                let op = code[i];
-                if (op == 0xe8 || op == 0xe9) && i + 5 <= n {
-                    let disp = read_le_i32(code, i + 1) as i64;
-                    let dest = (base_va + i as u64 + 5).wrapping_add(disp as u64);
-                    if !target_set.contains(&dest) {
-                        if let Some(&hit) = by_entry.get(&dest) {
-                            callees.entry(dest).or_insert_with(|| hit.clone());
-                        }
+        visit_code_refs(img, fn_entry.start_va, code, |cr| match cr.kind {
+            CodeRefKind::DirectCall | CodeRefKind::TailJump => {
+                if !target_set.contains(&cr.target_va) {
+                    if let Some(&hit) = by_entry.get(&cr.target_va) {
+                        callees.entry(cr.target_va).or_insert_with(|| hit.clone());
                     }
-                } else if op == 0xff && i + 6 <= n && (code[i + 1] == 0x15 || code[i + 1] == 0x25)
-                {
-                    let disp = read_le_i32(code, i + 2) as i64;
-                    let got_va = (base_va + i as u64 + 6).wrapping_add(disp as u64);
-                    if img.is_data_va(got_va, 8) {
-                        if let Some(dest) = img.read_u64_relocated(got_va) {
-                            if let Some(&hit) = by_entry.get(&dest) {
-                                got_labels
-                                    .entry(got_va)
-                                    .or_insert_with(|| format!("got.{}", sanitize_ident(&hit.name)));
-                                if !target_set.contains(&dest) {
-                                    callees.entry(dest).or_insert_with(|| hit.clone());
-                                }
-                            }
-                        }
+                }
+            }
+            CodeRefKind::GotCall | CodeRefKind::GotJump => {
+                if let Some(got_va) = cr.via_va {
+                    ref_data_vas.insert(got_va);
+                }
+                if let Some(&hit) = by_entry.get(&cr.target_va) {
+                    if let Some(got_va) = cr.via_va {
+                        got_labels
+                            .entry(got_va)
+                            .or_insert_with(|| format!("got.{}", sanitize_ident(&hit.name)));
                     }
-                } else if (op == 0x48 || op == 0x4c)
-                    && i + 7 <= n
-                    && (code[i + 1] == 0x8d || code[i + 1] == 0x8b)
-                    && (code[i + 2] & 0xc7) == 0x05
-                {
-                    let disp = read_le_i32(code, i + 3) as i64;
-                    let addr = (base_va + i as u64 + 7).wrapping_add(disp as u64);
-                    if code[i + 1] == 0x8d {
-                        if !target_set.contains(&addr) {
-                            if let Some(&hit) = by_entry.get(&addr) {
-                                refs.entry(addr).or_insert_with(|| hit.clone());
-                            }
-                        }
-                    } else if img.is_data_va(addr, 8) {
-                        if let Some(dest) = img.read_u64_relocated(addr) {
-                            if let Some(&hit) = by_entry.get(&dest) {
-                                got_labels
-                                    .entry(addr)
-                                    .or_insert_with(|| format!("got.{}", sanitize_ident(&hit.name)));
-                                if !target_set.contains(&dest) {
-                                    refs.entry(dest).or_insert_with(|| hit.clone());
-                                }
-                            }
+                    if !target_set.contains(&cr.target_va) {
+                        callees.entry(cr.target_va).or_insert_with(|| hit.clone());
+                    }
+                }
+            }
+            CodeRefKind::AddrLoad => {
+                ref_data_vas.insert(cr.target_va);
+                if !target_set.contains(&cr.target_va) {
+                    if let Some(&hit) = by_entry.get(&cr.target_va) {
+                        refs.entry(cr.target_va).or_insert_with(|| hit.clone());
+                    }
+                }
+            }
+            CodeRefKind::MemLoad => {
+                ref_data_vas.insert(cr.target_va);
+                if let Some(dest) = cr.deref_va {
+                    if let Some(&hit) = by_entry.get(&dest) {
+                        got_labels
+                            .entry(cr.target_va)
+                            .or_insert_with(|| format!("got.{}", sanitize_ident(&hit.name)));
+                        if !target_set.contains(&dest) {
+                            refs.entry(dest).or_insert_with(|| hit.clone());
                         }
                     }
                 }
             }
-        } else if img.arch == Arch::Aarch64 {
-            let mut adrp_regs = [0u64; 32];
-            for i in (0..code.len().saturating_sub(3)).step_by(4) {
-                let insn = read_le_u32(code, i);
-                let pc = base_va + i as u64;
-                let top6 = insn >> 26;
-                if top6 == 0b000101 || top6 == 0b100101 {
-                    let mut imm26 = (insn & 0x03ff_ffff) as i64;
-                    if (imm26 & (1 << 25)) != 0 {
-                        imm26 -= 1 << 26;
-                    }
-                    let dest = pc.wrapping_add((imm26 << 2) as u64);
-                    if !target_set.contains(&dest) {
-                        if let Some(&hit) = by_entry.get(&dest) {
-                            callees.entry(dest).or_insert_with(|| hit.clone());
-                        }
-                    }
-                } else if (insn & 0x9f00_0000) == 0x9000_0000 {
-                    let rd = (insn & 0x1f) as usize;
-                    let immlo = ((insn >> 29) & 0x3) as i64;
-                    let immhi = (((insn >> 5) & 0x7ffff) as i64) << 2;
-                    let mut imm = immhi | immlo;
-                    if (imm & (1 << 20)) != 0 {
-                        imm -= 1 << 21;
-                    }
-                    adrp_regs[rd] = (pc & !0xfff).wrapping_add((imm << 12) as u64);
-                } else if (insn & 0xffc0_0000) == 0xf940_0000 {
-                    let rn = ((insn >> 5) & 0x1f) as usize;
-                    let imm12 = ((insn >> 10) & 0xfff) as u64;
-                    if adrp_regs[rn] != 0 {
-                        let got_va = adrp_regs[rn].wrapping_add(imm12 << 3);
-                        if img.is_data_va(got_va, 8) {
-                            if let Some(dest) = img.read_u64_relocated(got_va) {
-                                if let Some(&hit) = by_entry.get(&dest) {
-                                    got_labels
-                                        .entry(got_va)
-                                        .or_insert_with(|| format!("got.{}", sanitize_ident(&hit.name)));
-                                    if !target_set.contains(&dest) {
-                                        refs.entry(dest).or_insert_with(|| hit.clone());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        });
     }
     (
         callees.into_values().collect(),
         refs.into_values().collect(),
         got_labels.into_iter().collect(),
+        ref_data_vas,
     )
 }
 

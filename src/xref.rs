@@ -1,4 +1,5 @@
-use crate::image::{BinaryImage, read_le_i32, read_le_u32};
+use crate::image::{BinaryImage, read_le_u32};
+use crate::isa::{CodeRefKind, visit_code_refs};
 use crate::pclntab::find_subslice;
 use crate::{Arch, CallGraph, FunctionIndex};
 use anyhow::{Result, bail};
@@ -363,16 +364,24 @@ fn resolve_xrefs_to_targets(
             let Some(code) = img.slice_at_va(f.start_va, len) else {
                 return local;
             };
-            let mut refs = Vec::new();
-            collect_code_data_refs(img, f.start_va, code, &mut refs);
-            for (site_va, cand_va) in refs {
+            visit_code_refs(img, f.start_va, code, |cr| {
+                let cand_va = match cr.kind {
+                    CodeRefKind::AddrLoad
+                    | CodeRefKind::MemLoad
+                    | CodeRefKind::DirectCall
+                    | CodeRefKind::TailJump => cr.target_va,
+                    CodeRefKind::GotCall | CodeRefKind::GotJump => {
+                        let Some(gva) = cr.via_va else { return };
+                        gva
+                    }
+                };
                 if let Some(val) = direct_targets.get(&cand_va) {
                     local.push(XrefHit {
                         target_va: cand_va,
                         target_value: val.clone(),
                         via_va: None,
                         kind: XrefKind::DirectCode,
-                        site_va,
+                        site_va: cr.site_va,
                         func_idx,
                         func_start_va: f.start_va,
                         func_end_va: f.end_va,
@@ -388,7 +397,7 @@ fn resolve_xrefs_to_targets(
                                 target_value: val.clone(),
                                 via_va: Some(via_va),
                                 kind: XrefKind::IndirectData,
-                                site_va,
+                                site_va: cr.site_va,
                                 func_idx,
                                 func_start_va: f.start_va,
                                 func_end_va: f.end_va,
@@ -398,7 +407,7 @@ fn resolve_xrefs_to_targets(
                         }
                     }
                 }
-            }
+            });
             local
         })
         .collect();
@@ -626,71 +635,6 @@ fn looks_like_string_row(img: &BinaryImage, row_va: u64) -> bool {
         }
     }
     false
-}
-
-fn collect_code_data_refs(img: &BinaryImage, base_va: u64, code: &[u8], out: &mut Vec<(u64, u64)>) {
-    if img.arch == Arch::X86_64 {
-        let n = code.len();
-        for i in 0..n.saturating_sub(4) {
-            let b0 = code[i];
-            if i + 7 <= n
-                && (b0 == 0x48 || b0 == 0x4c)
-                && (code[i + 1] == 0x8d || code[i + 1] == 0x8b)
-                && (code[i + 2] & 0xc7) == 0x05
-            {
-                let disp = read_le_i32(code, i + 3) as i64;
-                let site = base_va + i as u64;
-                let target = (site + 7).wrapping_add(disp as u64);
-                out.push((site, target));
-            } else if !img.is_pie && (0xb8..=0xbf).contains(&b0) && i + 5 <= n {
-                let site = base_va + i as u64;
-                let target = read_le_u32(code, i + 1) as u64;
-                out.push((site, target));
-            } else if !img.is_pie
-                && (b0 == 0x48 || b0 == 0x49)
-                && i + 7 <= n
-                && code[i + 1] == 0xc7
-                && (0xc0..=0xc7).contains(&code[i + 2])
-            {
-                let site = base_va + i as u64;
-                let target = read_le_i32(code, i + 3) as i64 as u64;
-                out.push((site, target));
-            }
-        }
-    } else if img.arch == Arch::Aarch64 {
-        let mut adrp_regs: [u64; 32] = [0; 32];
-        for i in (0..code.len().saturating_sub(3)).step_by(4) {
-            let insn = read_le_u32(code, i);
-            let site = base_va + i as u64;
-            if (insn & 0x9f00_0000) == 0x9000_0000 {
-                let rd = (insn & 0x1f) as usize;
-                let immlo = ((insn >> 29) & 0x3) as i64;
-                let immhi = (((insn >> 5) & 0x7ffff) as i64) << 2;
-                let mut imm = immhi | immlo;
-                if (imm & (1 << 20)) != 0 {
-                    imm -= 1 << 21;
-                }
-                adrp_regs[rd] = (site & !0xfff).wrapping_add((imm << 12) as u64);
-            } else if (insn & 0xff80_0000) == 0x9100_0000 {
-                let rd = (insn & 0x1f) as usize;
-                let rn = ((insn >> 5) & 0x1f) as usize;
-                let imm12 = ((insn >> 10) & 0xfff) as u64;
-                let shift = if ((insn >> 22) & 1) != 0 { 12 } else { 0 };
-                if adrp_regs[rn] != 0 {
-                    let target = adrp_regs[rn].wrapping_add(imm12 << shift);
-                    adrp_regs[rd] = target;
-                    out.push((site, target));
-                }
-            } else if (insn & 0xffc0_0000) == 0xf940_0000 {
-                let rn = ((insn >> 5) & 0x1f) as usize;
-                let imm12 = ((insn >> 10) & 0xfff) as u64;
-                if adrp_regs[rn] != 0 {
-                    let target = adrp_regs[rn].wrapping_add(imm12 << 3);
-                    out.push((site, target));
-                }
-            }
-        }
-    }
 }
 
 /// Detect static string-to-handler dispatch structures across the binary:
