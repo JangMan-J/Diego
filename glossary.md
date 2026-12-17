@@ -1,4 +1,4 @@
-# Glossary — `GoneIn60ms` (`diego`)
+# Glossary — `Diego` (`diego`)
 
 - **`pcHeader`**: Go 1.18+ header (`0xfffffff0` / `0xfffffff1`) indexing `funcnametab`, `cutab`, `filetab`, `pctab`, and `ftab`.
 - **`moduledata`**: Go runtime module descriptor (`runtime.firstmoduledata`, often in `.go.module`, `.noptrdata`, or `.data`) holding `text`/`minpc`/`maxpc`, `types`, and either Go <=1.26 `typelinks`/`itablinks` or Go 1.27+ `typedesclen`/`itaboffset`.

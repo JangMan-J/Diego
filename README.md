@@ -1,6 +1,6 @@
 <div align="center">
 
-# GoneIn60ms
+# Diego
 
 **`diego` — find, trace, diff, and decompile individual functions in stripped native binaries in seconds.**
 
@@ -26,10 +26,10 @@ Built for unencrypted 64-bit `x86_64` and `arm64` binaries that still carry runt
 
 ## Get started
 
-`info`, `search`, `callers`, `callees`, `xref`, `function-at`, `dispatch`, `vtables`, `disasm`, `types`, `strings`, and `diff` run standalone with no runtime dependencies. `decompile` and `seed-gpr` use a local Ghidra 12.x installation (`GHIDRA_INSTALL_DIR`) and JDK 21+ (`JAVA_HOME`). Install the `diego` binary from git or a local checkout:
+`info`, `search`, `callers`, `callees`, `xref`, `function-at`, `dispatch`, `vtables`, `disasm`, `types`, `strings`, and `diff` run standalone with no runtime dependencies. `decompile` and `seed-gpr` use a local Ghidra 12.x installation (`GHIDRA_INSTALL_DIR`) and JDK 21+ (`JAVA_HOME`). Install the `diego` binary from crates.io or git:
 
 ```sh
-cargo install --git https://github.com/JangMan-J/GoneIn60ms
+cargo install diego-cli
 ```
 
 Search a stripped Go binary for functions of interest, check who calls one, and decompile just that routine:

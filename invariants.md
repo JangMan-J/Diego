@@ -1,4 +1,4 @@
-# Invariants — `GoneIn60ms` (`diego`)
+# Invariants — `Diego` (`diego`)
 
 - **Read-only targets**: Target executables are memory-mapped read-only; no command mutates an inspected binary.
 - **Address translation consistency**: Virtual addresses reported by `info`, `search`, `callers`, `callees`, `types`, `strings`, and `diff` are container VAs (`ELF` `p_vaddr`, `Mach-O` `vmaddr`, `PE` `ImageBase + RVA`). Ghidra address translation shifts strictly by `program.getImageBase() - min_load_vaddr`.

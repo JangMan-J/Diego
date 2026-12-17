@@ -1,4 +1,4 @@
-# Kernel — `GoneIn60ms` (`diego`)
+# Kernel — `Diego` (`diego`)
 
 Fast static recovery, call-graph analysis, release diffing, and targeted `-noanalysis` headless Ghidra decompilation for stripped Go (`pclntab` + RTTI) and native (`.eh_frame`) binaries without full-program auto-analysis crawls.
 
