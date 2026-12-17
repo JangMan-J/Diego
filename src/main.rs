@@ -368,6 +368,9 @@ enum Commands {
         /// Maximum number of matched functions to decompile (0 = no limit)
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,
+        /// Expand k-hop outgoing callee neighborhood before decompiling (0 = target bodies only)
+        #[arg(short = 'd', long, default_value_t = 1)]
+        depth: usize,
         /// Ghidra .gpr file or directory to reuse (defaults to /var/tmp/<user>-diego/projects/...)
         #[arg(short = 'p', long)]
         project: Option<PathBuf>,
@@ -416,9 +419,15 @@ enum Commands {
         /// Override the Ghidra project name
         #[arg(long)]
         name: Option<String>,
+        /// Explicit function name(s) or 0x<va> address(es) to disassemble and seed
+        #[arg(short = 'f', long = "function", value_name = "FUNCTION")]
+        functions: Vec<String>,
         /// Disassemble and create full function bodies for names matching REGEX
         #[arg(short = 'm', long = "match", alias = "match-pattern", value_name = "REGEX")]
         match_pattern: Option<String>,
+        /// Expand k-hop outgoing callee neighborhood around matched functions
+        #[arg(short = 'd', long, default_value_t = 1)]
+        depth: usize,
         /// Cap matched functions disassembled in this pass (0 = no limit)
         #[arg(short = 'n', long, default_value_t = 0)]
         limit: usize,
@@ -1237,7 +1246,7 @@ fn main() -> Result<()> {
                     project_name_override: None,
                     ephemeral: false,
                     with_rtti: true,
-                    depth: 0,
+                    depth: 1,
                     all_stubs: false,
                     all_labels: false,
                     heap_gb,
@@ -1259,6 +1268,7 @@ fn main() -> Result<()> {
             selectors,
             regex,
             limit,
+            depth,
             project,
             ephemeral,
             no_rtti,
@@ -1283,7 +1293,7 @@ fn main() -> Result<()> {
                 project_name_override: None,
                 ephemeral,
                 with_rtti: !no_rtti,
-                depth: 0,
+                depth,
                 all_stubs: false,
                 all_labels: false,
                 heap_gb,
@@ -1308,7 +1318,9 @@ fn main() -> Result<()> {
             binary,
             project,
             name,
+            functions,
             match_pattern,
+            depth,
             limit,
             all_functions,
             all_stubs,
@@ -1323,22 +1335,42 @@ fn main() -> Result<()> {
         } => {
             let img = BinaryImage::open(&binary, arch)?;
             let idx = FunctionIndex::load(&img, mode)?;
+            let has_targeted_selectors = !functions.is_empty() || match_pattern.is_some();
             let mut disasm_targets = if all_functions {
                 idx.functions.clone()
-            } else if let Some(pat) = match_pattern {
-                idx.select(&[pat], true, limit)?
             } else {
-                Vec::new()
+                let mut selected = Vec::new();
+                let mut seen = HashSet::new();
+                if !functions.is_empty() {
+                    for f in idx.select(&functions, false, limit)? {
+                        if seen.insert(f.start_va) {
+                            selected.push(f);
+                        }
+                    }
+                }
+                if let Some(ref pat) = match_pattern {
+                    for f in idx.select(std::slice::from_ref(pat), true, limit)? {
+                        if seen.insert(f.start_va) {
+                            selected.push(f);
+                        }
+                    }
+                }
+                selected
             };
             if limit > 0 && disasm_targets.len() > limit {
                 disasm_targets.truncate(limit);
             }
+            let effective_depth = if !all_functions && has_targeted_selectors {
+                depth
+            } else {
+                0
+            };
             let opts = GhidraJobOptions {
                 project,
                 project_name_override: name,
                 ephemeral: false,
                 with_rtti: !no_rtti,
-                depth: 0,
+                depth: effective_depth,
                 all_stubs,
                 all_labels,
                 heap_gb,

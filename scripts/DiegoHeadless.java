@@ -5,6 +5,8 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import ghidra.app.cmd.disassemble.DisassembleCommand;
+import ghidra.app.cmd.function.ApplyFunctionSignatureCmd;
+import ghidra.app.cmd.function.FunctionRenameOption;
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileOptions;
 import ghidra.app.decompiler.DecompileResults;
@@ -14,11 +16,21 @@ import ghidra.app.decompiler.parallel.DecompilerCallback;
 import ghidra.app.decompiler.parallel.ParallelDecompiler;
 import ghidra.app.util.cparser.C.CParser;
 import ghidra.app.util.headless.HeadlessScript;
+import ghidra.app.util.parser.FunctionSignatureParser;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressRangeImpl;
 import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.address.AddressSpace;
+import ghidra.program.model.data.CategoryPath;
+import ghidra.program.model.data.CharDataType;
+import ghidra.program.model.data.DataType;
+import ghidra.program.model.data.DataTypeConflictHandler;
+import ghidra.program.model.data.DataTypeManager;
+import ghidra.program.model.data.FunctionDefinitionDataType;
+import ghidra.program.model.data.PointerDataType;
 import ghidra.program.model.data.StringDataType;
+import ghidra.program.model.data.StructureDataType;
+import ghidra.program.model.data.UnsignedLongLongDataType;
 import ghidra.program.model.listing.CommentType;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.FunctionManager;
@@ -26,6 +38,8 @@ import ghidra.program.model.listing.Instruction;
 import ghidra.program.model.listing.InstructionIterator;
 import ghidra.program.model.listing.Listing;
 import ghidra.program.model.symbol.Namespace;
+import ghidra.program.model.symbol.RefType;
+import ghidra.program.model.symbol.ReferenceManager;
 import ghidra.program.model.symbol.SourceType;
 import ghidra.program.model.symbol.Symbol;
 import ghidra.program.model.symbol.SymbolTable;
@@ -56,7 +70,14 @@ import java.util.Map;
  */
 public class DiegoHeadless extends HeadlessScript {
 
-    private record FuncSpec(long startVa, long endVa, String rawName, String sourceLoc) {}
+    private record FuncSpec(
+        long startVa,
+        long endVa,
+        String rawName,
+        String sourceLoc,
+        String abi,
+        boolean noReturn
+    ) {}
 
     private static final int SAFE_SYMBOL_LEN = 1960;
 
@@ -80,6 +101,9 @@ public class DiegoHeadless extends HeadlessScript {
         String stubsTsv = getStringOr(spec, "stubs_tsv", "");
         String functionsTsv = getStringOr(spec, "functions_tsv", "");
         String stringsTsv = getStringOr(spec, "strings_tsv", "");
+        String stringHeadersTsv = getStringOr(spec, "string_headers_tsv", "");
+        String refsTsv = getStringOr(spec, "refs_tsv", "");
+        String prototypesTsv = getStringOr(spec, "prototypes_tsv", "");
         String structsHeader = getStringOr(spec, "structs_c_path", "");
         boolean preferAbiInternal = !spec.has("use_abi_internal") || spec.get("use_abi_internal").getAsBoolean();
         int decompileTimeout = spec.has("decompile_timeout_sec")
@@ -92,6 +116,8 @@ public class DiegoHeadless extends HeadlessScript {
         SymbolTable st = currentProgram.getSymbolTable();
         Listing listing = currentProgram.getListing();
         Namespace globalNs = currentProgram.getGlobalNamespace();
+        DataTypeManager dtm = currentProgram.getDataTypeManager();
+        ReferenceManager refMgr = currentProgram.getReferenceManager();
         boolean hasAbiInternal = preferAbiInternal && (fm.getCallingConvention("abi-internal") != null);
 
         int labelsApplied = 0;
@@ -99,11 +125,16 @@ public class DiegoHeadless extends HeadlessScript {
         int functionsDisassembled = 0;
         int functionsCreated = 0;
         int stringsDefined = 0;
+        int stringHeadersDefined = 0;
+        int refsApplied = 0;
+        int noreturnApplied = 0;
+        int prototypesApplied = 0;
         boolean structsImported = false;
 
         if (!readOnlyDecompile && (
             !labelsTsv.isEmpty() || !stubsTsv.isEmpty() || !functionsTsv.isEmpty()
-            || !stringsTsv.isEmpty() || !structsHeader.isEmpty()
+            || !stringsTsv.isEmpty() || !stringHeadersTsv.isEmpty()
+            || !refsTsv.isEmpty() || !prototypesTsv.isEmpty() || !structsHeader.isEmpty()
         )) {
             int tx = currentProgram.startTransaction("diego seed");
             boolean commit = false;
@@ -115,7 +146,7 @@ public class DiegoHeadless extends HeadlessScript {
                         byte[] hdrBytes = Files.readAllBytes(hp);
                         if (hdrBytes.length > 0) {
                             try {
-                                CParser parser = new CParser(currentProgram.getDataTypeManager(), true, null);
+                                CParser parser = new CParser(dtm, true, null);
                                 parser.parse(new ByteArrayInputStream(hdrBytes));
                                 structsImported = true;
                             } catch (Exception e) {
@@ -153,6 +184,31 @@ public class DiegoHeadless extends HeadlessScript {
                     }
                 }
 
+                // 2b. Define 16-byte GoString (ptr, len) headers in data sections
+                if (!stringHeadersTsv.isEmpty()) {
+                    DataType goStringDt = ensureGoStringDataType(dtm);
+                    try (BufferedReader br = Files.newBufferedReader(Path.of(stringHeadersTsv), StandardCharsets.UTF_8)) {
+                        String line;
+                        while ((line = br.readLine()) != null) {
+                            String trimmed = line.trim();
+                            if (trimmed.isEmpty()) continue;
+                            monitor.checkCancelled();
+                            long va = parseHexLong(trimmed);
+                            Address hAddr = space.getAddress(va + addrDelta);
+                            Address eAddr = space.getAddress(va + 15 + addrDelta);
+                            if (!currentProgram.getMemory().contains(hAddr) || !currentProgram.getMemory().contains(eAddr)) {
+                                continue;
+                            }
+                            try {
+                                listing.clearCodeUnits(hAddr, eAddr, false);
+                                listing.createData(hAddr, goStringDt);
+                                stringHeadersDefined++;
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
+                }
+
                 // 3. Disassemble & create bounded target functions
                 List<FuncSpec> funcSpecs = new ArrayList<>();
                 if (!functionsTsv.isEmpty()) {
@@ -160,14 +216,16 @@ public class DiegoHeadless extends HeadlessScript {
                         String line;
                         while ((line = br.readLine()) != null) {
                             if (line.isEmpty()) continue;
-                            String[] parts = line.split("\t", 4);
+                            String[] parts = line.split("\t", 6);
                             if (parts.length < 3) continue;
                             long sVa = parseHexLong(parts[0]);
                             long eVa = parseHexLong(parts[1]);
                             if (Long.compareUnsigned(eVa, sVa) <= 0) eVa = sVa + 1;
                             String rName = parts[2];
                             String sLoc = parts.length >= 4 ? parts[3] : "";
-                            funcSpecs.add(new FuncSpec(sVa, eVa, rName, sLoc));
+                            String abi = parts.length >= 5 ? parts[4].trim() : "";
+                            boolean noRet = parts.length >= 6 && "1".equals(parts[5].trim());
+                            funcSpecs.add(new FuncSpec(sVa, eVa, rName, sLoc, abi, noRet));
                         }
                     }
                 }
@@ -246,8 +304,16 @@ public class DiegoHeadless extends HeadlessScript {
                         }
                     }
                     if (fn != null) {
-                        if (hasAbiInternal && !"abi-internal".equals(fn.getCallingConventionName())) {
-                            fn.setCallingConvention("abi-internal");
+                        String cc = resolveCallingConvention(fm, fs.abi(), hasAbiInternal);
+                        if (cc != null && !cc.equals(fn.getCallingConventionName())) {
+                            try {
+                                fn.setCallingConvention(cc);
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        if (fs.noReturn() || isKnownNoReturnName(fs.rawName())) {
+                            fn.setNoReturn(true);
+                            noreturnApplied++;
                         }
                         String comment = "Symbol: " + fs.rawName()
                             + (fs.sourceLoc().isEmpty() ? "" : "\nSource: " + fs.sourceLoc());
@@ -262,13 +328,24 @@ public class DiegoHeadless extends HeadlessScript {
                         while ((line = br.readLine()) != null) {
                             if (line.isEmpty()) continue;
                             monitor.checkCancelled();
-                            int tab = line.indexOf('\t');
-                            if (tab < 0) continue;
-                            long va = parseHexLong(line.substring(0, tab));
-                            String rawName = line.substring(tab + 1);
+                            String[] parts = line.split("\t", 4);
+                            if (parts.length < 2) continue;
+                            long va = parseHexLong(parts[0]);
+                            String rawName = parts[1];
+                            String abi = parts.length >= 3 ? parts[2].trim() : "";
+                            boolean noRet = parts.length >= 4 && "1".equals(parts[3].trim());
                             Address addr = space.getAddress(va + addrDelta);
                             if (!currentProgram.getMemory().contains(addr)) continue;
-                            if (fm.getFunctionContaining(addr) != null) continue;
+                            Function existingFn = fm.getFunctionContaining(addr);
+                            if (existingFn != null) {
+                                if (existingFn.getEntryPoint().equals(addr)
+                                    && (noRet || isKnownNoReturnName(rawName))
+                                    && !existingFn.hasNoReturn()) {
+                                    existingFn.setNoReturn(true);
+                                    noreturnApplied++;
+                                }
+                                continue;
+                            }
                             String cleanName = sanitizeSymbolName(rawName);
                             try {
                                 Function stub = fm.createFunction(
@@ -278,8 +355,18 @@ public class DiegoHeadless extends HeadlessScript {
                                     new AddressSet(addr, addr),
                                     SourceType.USER_DEFINED
                                 );
-                                if (stub != null && hasAbiInternal) {
-                                    stub.setCallingConvention("abi-internal");
+                                if (stub != null) {
+                                    String cc = resolveCallingConvention(fm, abi, hasAbiInternal);
+                                    if (cc != null) {
+                                        try {
+                                            stub.setCallingConvention(cc);
+                                        } catch (Exception ignored) {
+                                        }
+                                    }
+                                    if (noRet || isKnownNoReturnName(rawName)) {
+                                        stub.setNoReturn(true);
+                                        noreturnApplied++;
+                                    }
                                 }
                                 stubsCreated++;
                             } catch (Exception ignored) {
@@ -312,6 +399,79 @@ public class DiegoHeadless extends HeadlessScript {
                                     sym.setPrimary();
                                 }
                                 labelsApplied++;
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
+                }
+
+                // 6. Populate pre-decoded code & data edges into ReferenceManager
+                if (!refsTsv.isEmpty()) {
+                    try (BufferedReader br = Files.newBufferedReader(Path.of(refsTsv), StandardCharsets.UTF_8)) {
+                        String line;
+                        while ((line = br.readLine()) != null) {
+                            if (line.isEmpty()) continue;
+                            monitor.checkCancelled();
+                            String[] parts = line.split("\t", 3);
+                            if (parts.length < 3) continue;
+                            long fromVa = parseHexLong(parts[0]);
+                            long toVa = parseHexLong(parts[1]);
+                            RefType refType = switch (parts[2].trim()) {
+                                case "call" -> RefType.UNCONDITIONAL_CALL;
+                                case "indirect_call" -> RefType.COMPUTED_CALL;
+                                case "jump" -> RefType.UNCONDITIONAL_JUMP;
+                                case "data" -> RefType.DATA;
+                                default -> null;
+                            };
+                            if (refType == null) continue;
+                            Address fromAddr = space.getAddress(fromVa + addrDelta);
+                            Address toAddr = space.getAddress(toVa + addrDelta);
+                            if (!currentProgram.getMemory().contains(fromAddr)
+                                || !currentProgram.getMemory().contains(toAddr)) {
+                                continue;
+                            }
+                            try {
+                                refMgr.addMemoryReference(fromAddr, toAddr, refType, SourceType.USER_DEFINED, 0);
+                                refsApplied++;
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
+                }
+
+                // 7. Apply word-flattened C method prototypes
+                if (!prototypesTsv.isEmpty()) {
+                    FunctionSignatureParser sigParser = new FunctionSignatureParser(dtm, null);
+                    try (BufferedReader br = Files.newBufferedReader(Path.of(prototypesTsv), StandardCharsets.UTF_8)) {
+                        String line;
+                        while ((line = br.readLine()) != null) {
+                            if (line.isEmpty()) continue;
+                            monitor.checkCancelled();
+                            int tab = line.indexOf('\t');
+                            if (tab < 0) continue;
+                            long fnVa = parseHexLong(line.substring(0, tab));
+                            String protoStr = line.substring(tab + 1).trim();
+                            while (protoStr.endsWith(";")) {
+                                protoStr = protoStr.substring(0, protoStr.length() - 1).trim();
+                            }
+                            if (protoStr.isEmpty()) continue;
+                            Address addr = space.getAddress(fnVa + addrDelta);
+                            Function fn = fm.getFunctionAt(addr);
+                            if (fn == null) continue;
+                            try {
+                                FunctionDefinitionDataType sig = sigParser.parse(null, protoStr);
+                                if (sig != null) {
+                                    ApplyFunctionSignatureCmd applyCmd = new ApplyFunctionSignatureCmd(
+                                        addr,
+                                        sig,
+                                        SourceType.USER_DEFINED,
+                                        true,
+                                        FunctionRenameOption.NO_CHANGE
+                                    );
+                                    if (applyCmd.applyTo(currentProgram, monitor)) {
+                                        prototypesApplied++;
+                                    }
+                                }
                             } catch (Exception ignored) {
                             }
                         }
@@ -408,6 +568,10 @@ public class DiegoHeadless extends HeadlessScript {
             report.addProperty("functions_disassembled", functionsDisassembled);
             report.addProperty("functions_created", functionsCreated);
             report.addProperty("strings_defined", stringsDefined);
+            report.addProperty("string_headers_defined", stringHeadersDefined);
+            report.addProperty("refs_applied", refsApplied);
+            report.addProperty("noreturn_applied", noreturnApplied);
+            report.addProperty("prototypes_applied", prototypesApplied);
             report.addProperty("structs_imported", structsImported);
             report.addProperty("total_program_functions", fm.getFunctionCount());
             JsonArray arr = new JsonArray();
@@ -421,10 +585,84 @@ public class DiegoHeadless extends HeadlessScript {
         }
 
         println(String.format(
-            "diego complete: labels=%d stubs=%d disasm=%d created=%d strings=%d structs=%s decompiled=%d",
+            "diego complete: labels=%d stubs=%d disasm=%d created=%d strings=%d headers=%d refs=%d noreturn=%d protos=%d structs=%s decompiled=%d",
             labelsApplied, stubsCreated, functionsDisassembled, functionsCreated,
-            stringsDefined, structsImported, funcsToDecompile.size()
+            stringsDefined, stringHeadersDefined, refsApplied, noreturnApplied, prototypesApplied,
+            structsImported, funcsToDecompile.size()
         ));
+    }
+
+    private static DataType ensureGoStringDataType(DataTypeManager dtm) {
+        List<DataType> matches = new ArrayList<>();
+        dtm.findDataTypes("GoString", matches);
+        for (DataType dt : matches) {
+            if (dt.getLength() == 16) {
+                return dt;
+            }
+        }
+        StructureDataType stDt = new StructureDataType(CategoryPath.ROOT, "GoString", 0, dtm);
+        stDt.add(PointerDataType.getPointer(CharDataType.dataType, 8), 8, "ptr", null);
+        stDt.add(UnsignedLongLongDataType.dataType, 8, "len", null);
+        return dtm.addDataType(stDt, DataTypeConflictHandler.DEFAULT_HANDLER);
+    }
+
+    private static String resolveCallingConvention(
+        FunctionManager fm,
+        String abi,
+        boolean hasAbiInternal
+    ) {
+        if (abi == null || abi.isEmpty()) {
+            return hasAbiInternal ? "abi-internal" : null;
+        }
+        return switch (abi) {
+            case "go_abi_internal" -> fm.getCallingConvention("abi-internal") != null ? "abi-internal" : null;
+            case "go_abi0" -> fm.getCallingConvention("abi0") != null ? "abi0" : null;
+            case "win64" -> {
+                if (fm.getCallingConvention("MSABI") != null) yield "MSABI";
+                if (fm.getCallingConvention("__fastcall") != null) yield "__fastcall";
+                yield null;
+            }
+            case "sysv" -> {
+                if (fm.getCallingConvention("__stdcall") != null) yield "__stdcall";
+                if (fm.getCallingConvention("__cdecl") != null) yield "__cdecl";
+                yield null;
+            }
+            default -> null;
+        };
+    }
+
+    private static boolean isKnownNoReturnName(String rawName) {
+        if (rawName == null || rawName.isEmpty()) return false;
+        String n = rawName.trim();
+        if (n.endsWith(".abi0")) {
+            n = n.substring(0, n.length() - 5);
+        } else if (n.endsWith(".abiinternal")) {
+            n = n.substring(0, n.length() - 12);
+        }
+        if (n.equals("runtime.gopanic")
+            || n.startsWith("runtime.goPanic")
+            || n.equals("runtime.throw")
+            || n.startsWith("runtime.fatal")
+            || n.startsWith("runtime.abort")
+            || n.startsWith("runtime.exit")
+            || n.equals("os.Exit")) {
+            return true;
+        }
+        if (n.startsWith("runtime.panic")) {
+            if (!n.startsWith("runtime.panicking") && !n.startsWith("runtime.panicdefer")) {
+                return true;
+            }
+        }
+        String base = n;
+        while (base.startsWith("_") && !base.equals("_exit") && !base.startsWith("__cxa_")) {
+            base = base.substring(1);
+        }
+        return n.equals("abort")
+            || base.equals("abort")
+            || n.equals("_exit")
+            || n.equals("rust_begin_unwind")
+            || n.endsWith("::rust_begin_unwind")
+            || n.equals("__cxa_throw");
     }
 
     private static long parseHexLong(String s) {

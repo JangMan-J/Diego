@@ -1,15 +1,20 @@
 use crate::image::BinaryImage;
 use crate::isa::{CodeRefKind, visit_code_refs};
 use crate::names::{VtableKind, extract_vtables, sanitize_ident};
-use crate::rtti::{extract_rtti, extract_strings, render_c_structs};
-use crate::{Arch, FunctionEntry, FunctionIndex, GoTypeInfo, IndexKind};
+use crate::rtti::{
+    c_ident, extract_rtti, extract_strings, is_valid_printable_string_at, render_c_structs,
+};
+use crate::{
+    Arch, BinaryFormat, CallGraph, CallingAbi, FunctionEntry, FunctionIndex, GoTypeInfo, IndexKind,
+    RttiCatalog,
+};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
@@ -38,6 +43,26 @@ pub enum GhidraRefKind {
     Data,
 }
 
+impl GhidraRefKind {
+    fn as_tsv_str(self) -> &'static str {
+        match self {
+            Self::Call => "call",
+            Self::IndirectCall => "indirect_call",
+            Self::Jump => "jump",
+            Self::Data => "data",
+        }
+    }
+
+    fn dedup_tag(self) -> u8 {
+        match self {
+            Self::Call => 0,
+            Self::IndirectCall => 1,
+            Self::Jump => 2,
+            Self::Data => 3,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GhidraRefSpec {
     pub from_va: u64,
@@ -59,39 +84,95 @@ pub struct GhidraEnrichment {
 }
 
 pub fn ghidra_import_spec_for_image(
-    _img: &BinaryImage,
+    img: &BinaryImage,
     idx: &FunctionIndex,
 ) -> (&'static str, Option<&'static str>) {
-    (
-        processor_for_arch(idx.arch),
-        (idx.kind == IndexKind::GoPclntab).then_some("golang"),
-    )
+    let is_go = idx.kind == IndexKind::GoPclntab;
+    match (img.format, img.arch) {
+        (BinaryFormat::MachO64, Arch::Aarch64) => (
+            "AARCH64:LE:64:AppleSilicon",
+            Some(if is_go { "golang" } else { "default" }),
+        ),
+        (BinaryFormat::Pe64, Arch::Aarch64) => (
+            "AARCH64:LE:64:v8A",
+            Some(if is_go { "golang" } else { "windows" }),
+        ),
+        (_, Arch::Aarch64) => (
+            "AARCH64:LE:64:v8A",
+            Some(if is_go { "golang" } else { "default" }),
+        ),
+        (BinaryFormat::Pe64, Arch::X86_64) => (
+            "x86:LE:64:default",
+            Some(if is_go { "golang" } else { "windows" }),
+        ),
+        (_, Arch::X86_64) => (
+            "x86:LE:64:default",
+            Some(if is_go { "golang" } else { "gcc" }),
+        ),
+    }
 }
 
 pub fn build_ghidra_enrichment_with_depth(
     img: &BinaryImage,
     idx: &FunctionIndex,
     disasm_targets: &[FunctionEntry],
-    _depth: usize,
+    depth: usize,
     with_rtti: bool,
 ) -> GhidraEnrichment {
-    build_ghidra_enrichment(img, idx, disasm_targets, with_rtti)
-}
+    let mut neighborhood: Vec<FunctionEntry> = Vec::with_capacity(disasm_targets.len());
+    let mut neighborhood_set: HashSet<u64> = HashSet::with_capacity(disasm_targets.len());
+    for f in disasm_targets {
+        if neighborhood_set.insert(f.start_va) {
+            neighborhood.push(f.clone());
+        }
+    }
 
-pub fn build_ghidra_enrichment(
-    img: &BinaryImage,
-    idx: &FunctionIndex,
-    disasm_targets: &[FunctionEntry],
-    with_rtti: bool,
-) -> GhidraEnrichment {
-    let (callees, closure_refs, got_labels, ref_data_vas) =
-        scan_target_code_refs(img, idx, disasm_targets);
-    let disasm_set: HashSet<u64> = disasm_targets.iter().map(|f| f.start_va).collect();
+    if depth > 0 && !disasm_targets.is_empty() && disasm_targets.len() < idx.functions.len() {
+        let cg = CallGraph::build(img, idx);
+        let idx_by_va: HashMap<u64, usize> = idx
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.start_va, i))
+            .collect();
+        let cap = disasm_targets.len().saturating_mul(64).max(512);
+        let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+        for f in &neighborhood {
+            if let Some(&fi) = idx_by_va.get(&f.start_va) {
+                queue.push_back((fi, 0));
+            }
+        }
+        while let Some((cur_idx, d)) = queue.pop_front() {
+            if d >= depth || neighborhood.len() >= cap {
+                continue;
+            }
+            for edge in cg.callees_of(cur_idx) {
+                if neighborhood.len() >= cap {
+                    break;
+                }
+                let callee = &idx.functions[edge.callee_idx];
+                if neighborhood_set.insert(callee.start_va) {
+                    neighborhood.push(callee.clone());
+                    if d + 1 < depth {
+                        queue.push_back((edge.callee_idx, d + 1));
+                    }
+                }
+            }
+        }
+    }
+
+    let ScannedCodeRefs {
+        callees,
+        closure_refs,
+        got_labels,
+        ref_data_vas,
+        refs,
+    } = scan_target_code_refs(img, idx, &neighborhood);
 
     let mut seen_label_vas: HashSet<u64> = HashSet::new();
     let mut labels: Vec<(u64, String)> = Vec::new();
     let mut push_label = |va: u64, name: String| {
-        if va != 0 && !disasm_set.contains(&va) && seen_label_vas.insert(va) {
+        if va != 0 && !neighborhood_set.contains(&va) && seen_label_vas.insert(va) {
             labels.push((va, name));
         }
     };
@@ -104,19 +185,43 @@ pub fn build_ghidra_enrichment(
     }
 
     let mut strings = Vec::new();
-    if !disasm_targets.is_empty() && disasm_targets.len() <= 2000 {
-        let lits = extract_strings(img, idx, Some(disasm_targets), 4, 2000);
+    let mut seen_strings: HashSet<(u64, usize)> = HashSet::new();
+    if !neighborhood.is_empty() && neighborhood.len() <= 2000 {
+        let lits = extract_strings(img, idx, Some(&neighborhood), 4, 2000);
         for s in lits {
-            strings.push((s.va, s.len));
+            if seen_strings.insert((s.va, s.len)) {
+                strings.push((s.va, s.len));
+            }
         }
     }
 
+    let mut string_headers: Vec<u64> = Vec::new();
+    for &dva in &ref_data_vas {
+        if (dva & 7) == 0 && img.is_data_va(dva, 16) {
+            if let (Some(sptr), Some(slen)) =
+                (img.read_u64_relocated(dva), img.read_u64_raw(dva + 8))
+            {
+                if (2..=4096).contains(&slen)
+                    && is_valid_printable_string_at(img, sptr, slen as usize)
+                {
+                    string_headers.push(dva);
+                    if seen_strings.insert((sptr, slen as usize)) {
+                        strings.push((sptr, slen as usize));
+                    }
+                }
+            }
+        }
+    }
+    string_headers.sort_unstable();
+    string_headers.dedup();
+
     let mut structs_c = String::new();
+    let mut prototypes: Vec<(u64, String)> = Vec::new();
 
     if with_rtti && idx.kind == IndexKind::GoPclntab {
         if let Ok(rtti) = extract_rtti(img, idx) {
             for it in &rtti.itabs {
-                if disasm_targets.is_empty() || ref_data_vas.contains(&it.va) {
+                if neighborhood.is_empty() || ref_data_vas.contains(&it.va) {
                     push_label(
                         it.va,
                         format!("go.itab.{},{}", it.concrete_name, it.interface_name),
@@ -129,17 +234,18 @@ pub fn build_ghidra_enrichment(
                 }
             }
             let selected_structs: Vec<GoTypeInfo> =
-                select_relevant_structs(&rtti.types, disasm_targets);
+                select_relevant_structs(&rtti.types, &neighborhood);
             if !selected_structs.is_empty() {
                 structs_c = render_c_structs(&selected_structs);
             }
+            prototypes = collect_go_method_prototypes(&rtti, &neighborhood, &callees);
         }
     }
 
     if with_rtti {
         let vtables = extract_vtables(img, idx);
         if !vtables.is_empty() {
-            // Map 1-hop `.got` / pointer slots referenced by `disasm_targets`
+            // Map 1-hop `.got` / pointer slots referenced by `neighborhood`
             let mut ref_indirect: HashMap<u64, u64> = HashMap::new();
             for &dva in &ref_data_vas {
                 if img.is_data_va(dva, 8) {
@@ -148,7 +254,7 @@ pub fn build_ghidra_enrichment(
                     }
                 }
             }
-            let include_all = disasm_targets.is_empty() || vtables.len() <= 512;
+            let include_all = neighborhood.is_empty() || vtables.len() <= 512;
             for vt in &vtables {
                 let ztv_va = vt.va.wrapping_sub(16);
                 let direct_hit = ref_data_vas.contains(&vt.va)
@@ -175,17 +281,30 @@ pub fn build_ghidra_enrichment(
         }
     }
 
+    if structs_c.is_empty() && (!prototypes.is_empty() || !string_headers.is_empty()) {
+        structs_c = render_c_structs(&[]);
+    }
+
     GhidraEnrichment {
-        neighborhood: Vec::new(),
+        neighborhood,
         callees,
         closure_refs,
         labels,
         strings,
-        string_headers: Vec::new(),
-        prototypes: Vec::new(),
-        refs: Vec::new(),
+        string_headers,
+        prototypes,
+        refs,
         structs_c,
     }
+}
+
+pub fn build_ghidra_enrichment(
+    img: &BinaryImage,
+    idx: &FunctionIndex,
+    disasm_targets: &[FunctionEntry],
+    with_rtti: bool,
+) -> GhidraEnrichment {
+    build_ghidra_enrichment_with_depth(img, idx, disasm_targets, 0, with_rtti)
 }
 
 pub fn run_ghidra_job(
@@ -200,24 +319,40 @@ pub fn run_ghidra_job(
     let _cleanup = TempDirGuard(work_dir.clone());
 
     let script_dir = ensure_headless_script_dir()?;
-    let enrichment = build_ghidra_enrichment(img, idx, disasm_targets, opts.with_rtti);
-    let disasm_set: HashSet<u64> = disasm_targets.iter().map(|f| f.start_va).collect();
+    let enrichment =
+        build_ghidra_enrichment_with_depth(img, idx, disasm_targets, opts.depth, opts.with_rtti);
+    let funcs_to_seed: &[FunctionEntry] = if enrichment.neighborhood.is_empty() {
+        disasm_targets
+    } else {
+        &enrichment.neighborhood
+    };
+    let seeded_set: HashSet<u64> = funcs_to_seed.iter().map(|f| f.start_va).collect();
 
     let funcs_tsv = work_dir.join("functions.tsv");
     let stubs_tsv = work_dir.join("stubs.tsv");
     let labels_tsv = work_dir.join("labels.tsv");
     let strings_tsv = work_dir.join("strings.tsv");
+    let string_headers_tsv = work_dir.join("string_headers.tsv");
+    let refs_tsv = work_dir.join("refs.tsv");
+    let prototypes_tsv = work_dir.join("prototypes.tsv");
     let structs_h = work_dir.join("structs.h");
     let out_json = work_dir.join("report.json");
     let spec_json = work_dir.join("spec.json");
 
     {
         let mut f = fs::File::create(&funcs_tsv)?;
-        for fn_entry in disasm_targets {
+        for fn_entry in funcs_to_seed {
+            let abi_str = effective_abi_str(img, idx, fn_entry);
+            let noreturn_flag = u8::from(fn_entry.no_return);
             writeln!(
                 f,
-                "0x{:x}\t0x{:x}\t{}\t{}",
-                fn_entry.start_va, fn_entry.end_va, fn_entry.name, fn_entry.source
+                "0x{:x}\t0x{:x}\t{}\t{}\t{}\t{}",
+                fn_entry.start_va,
+                fn_entry.end_va,
+                fn_entry.name,
+                fn_entry.source,
+                abi_str,
+                noreturn_flag
             )?;
         }
     }
@@ -226,13 +361,25 @@ pub fn run_ghidra_job(
         let mut f = fs::File::create(&stubs_tsv)?;
         if opts.all_stubs {
             for fn_entry in &idx.functions {
-                if !disasm_set.contains(&fn_entry.start_va) {
-                    writeln!(f, "0x{:x}\t{}", fn_entry.start_va, fn_entry.name)?;
+                if !seeded_set.contains(&fn_entry.start_va) {
+                    let abi_str = effective_abi_str(img, idx, fn_entry);
+                    let noreturn_flag = u8::from(fn_entry.no_return);
+                    writeln!(
+                        f,
+                        "0x{:x}\t{}\t{}\t{}",
+                        fn_entry.start_va, fn_entry.name, abi_str, noreturn_flag
+                    )?;
                 }
             }
         } else {
             for fn_entry in &enrichment.callees {
-                writeln!(f, "0x{:x}\t{}", fn_entry.start_va, fn_entry.name)?;
+                let abi_str = effective_abi_str(img, idx, fn_entry);
+                let noreturn_flag = u8::from(fn_entry.no_return);
+                writeln!(
+                    f,
+                    "0x{:x}\t{}\t{}\t{}",
+                    fn_entry.start_va, fn_entry.name, abi_str, noreturn_flag
+                )?;
             }
         }
     }
@@ -241,7 +388,7 @@ pub fn run_ghidra_job(
     if opts.all_labels {
         let mut seen: HashSet<u64> = label_entries.iter().map(|&(va, _)| va).collect();
         for fn_entry in &idx.functions {
-            if !disasm_set.contains(&fn_entry.start_va) && seen.insert(fn_entry.start_va) {
+            if !seeded_set.contains(&fn_entry.start_va) && seen.insert(fn_entry.start_va) {
                 label_entries.push((fn_entry.start_va, fn_entry.name.clone()));
             }
         }
@@ -252,6 +399,30 @@ pub fn run_ghidra_job(
         let mut sf = fs::File::create(&strings_tsv)?;
         for &(va, len) in &enrichment.strings {
             writeln!(sf, "0x{va:x}\t{len}")?;
+        }
+    }
+
+    let has_string_headers = !enrichment.string_headers.is_empty();
+    if has_string_headers {
+        let mut shf = fs::File::create(&string_headers_tsv)?;
+        for &hdr_va in &enrichment.string_headers {
+            writeln!(shf, "0x{hdr_va:x}")?;
+        }
+    }
+
+    let has_refs = !enrichment.refs.is_empty();
+    if has_refs {
+        let mut rf = fs::File::create(&refs_tsv)?;
+        for r in &enrichment.refs {
+            writeln!(rf, "0x{:x}\t0x{:x}\t{}", r.from_va, r.to_va, r.kind.as_tsv_str())?;
+        }
+    }
+
+    let has_prototypes = !enrichment.prototypes.is_empty();
+    if has_prototypes {
+        let mut pf = fs::File::create(&prototypes_tsv)?;
+        for (fn_va, proto) in &enrichment.prototypes {
+            writeln!(pf, "0x{fn_va:x}\t{proto}")?;
         }
     }
 
@@ -270,10 +441,13 @@ pub fn run_ghidra_job(
     let is_go = idx.kind == IndexKind::GoPclntab;
     let spec = json!({
         "min_load_vaddr": format!("0x{:x}", idx.min_load_vaddr),
-        "functions_tsv": if disasm_targets.is_empty() { "" } else { funcs_tsv.to_str().unwrap() },
+        "functions_tsv": if funcs_to_seed.is_empty() { "" } else { funcs_tsv.to_str().unwrap() },
         "stubs_tsv": if !opts.all_stubs && enrichment.callees.is_empty() { "" } else { stubs_tsv.to_str().unwrap() },
         "labels_tsv": if label_entries.is_empty() { "" } else { labels_tsv.to_str().unwrap() },
         "strings_tsv": if has_strings { strings_tsv.to_str().unwrap() } else { "" },
+        "string_headers_tsv": if has_string_headers { string_headers_tsv.to_str().unwrap() } else { "" },
+        "refs_tsv": if has_refs { refs_tsv.to_str().unwrap() } else { "" },
+        "prototypes_tsv": if has_prototypes { prototypes_tsv.to_str().unwrap() } else { "" },
         "structs_c_path": if has_structs { structs_h.to_str().unwrap() } else { "" },
         "use_abi_internal": is_go,
         "decompile_targets": decompile_targets.iter().map(|f| format!("0x{:x}", f.start_va)).collect::<Vec<_>>(),
@@ -304,14 +478,15 @@ pub fn run_ghidra_job(
         // Note: -cspec is import-time only; omit on -process
         ghidra_args.extend(["-process".into(), "-noanalysis".into()]);
     } else {
+        let (processor, cspec) = ghidra_import_spec_for_image(img, idx);
         ghidra_args.extend([
             "-import".into(),
             img.path.to_string_lossy().into_owned(),
             "-processor".into(),
-            processor_for_arch(idx.arch).into(),
+            processor.into(),
         ]);
-        if is_go {
-            ghidra_args.extend(["-cspec".into(), "golang".into()]);
+        if let Some(cs) = cspec {
+            ghidra_args.extend(["-cspec".into(), cs.into()]);
         }
         ghidra_args.push("-noanalysis".into());
         if opts.ephemeral {
@@ -388,6 +563,131 @@ pub fn run_ghidra_job(
     Ok(report)
 }
 
+fn effective_abi_str(
+    img: &BinaryImage,
+    idx: &FunctionIndex,
+    fn_entry: &FunctionEntry,
+) -> &'static str {
+    let abi = if idx.kind == IndexKind::GoPclntab {
+        match fn_entry.abi {
+            CallingAbi::GoAbi0 => CallingAbi::GoAbi0,
+            CallingAbi::GoAbiInternal => CallingAbi::GoAbiInternal,
+            CallingAbi::SysV => {
+                if fn_entry.name.ends_with(".abi0") {
+                    CallingAbi::GoAbi0
+                } else if fn_entry.name.contains('.') || fn_entry.name.starts_with("go_func_") {
+                    CallingAbi::GoAbiInternal
+                } else {
+                    CallingAbi::platform_default(img.format, img.arch)
+                }
+            }
+            other => other,
+        }
+    } else if fn_entry.abi == CallingAbi::SysV {
+        CallingAbi::platform_default(img.format, img.arch)
+    } else {
+        fn_entry.abi
+    };
+
+    match abi {
+        CallingAbi::GoAbiInternal => "go_abi_internal",
+        CallingAbi::GoAbi0 => "go_abi0",
+        CallingAbi::Win64 => "win64",
+        CallingAbi::SysV => "sysv",
+        CallingAbi::Aapcs64 => "aapcs64",
+        CallingAbi::AppleAarch64 => "apple_aarch64",
+    }
+}
+
+fn collect_go_method_prototypes(
+    rtti: &RttiCatalog,
+    neighborhood: &[FunctionEntry],
+    callees: &[FunctionEntry],
+) -> Vec<(u64, String)> {
+    if neighborhood.is_empty() && callees.is_empty() {
+        return Vec::new();
+    }
+    let fn_by_va: HashMap<u64, &FunctionEntry> = neighborhood
+        .iter()
+        .chain(callees.iter())
+        .map(|f| (f.start_va, f))
+        .collect();
+    let iface_by_name: HashMap<&str, &GoTypeInfo> = rtti
+        .types
+        .iter()
+        .filter(|t| t.kind == "interface")
+        .map(|t| (t.name.as_str(), t))
+        .collect();
+
+    let mut proto_by_va: HashMap<u64, String> = HashMap::new();
+    let bind_proto =
+        |fe: &FunctionEntry, tmpl: &str, out: &mut HashMap<u64, String>| {
+            out.entry(fe.start_va).or_insert_with(|| {
+                let clean_fn = c_ident(&fe.name);
+                tmpl.replacen("__fn", &clean_fn, 1)
+            });
+        };
+
+    for t in &rtti.types {
+        if t.kind == "interface" {
+            continue;
+        }
+        let base_type = t.name.trim_start_matches('*');
+        let short_type = base_type
+            .rsplit_once('.')
+            .map(|(_, s)| s)
+            .unwrap_or(base_type);
+
+        for m in &t.methods {
+            let Some(tmpl) = m.c_prototype.as_deref() else {
+                continue;
+            };
+            for va in [m.tfn_va, m.ifn_va].into_iter().flatten() {
+                if let Some(&fe) = fn_by_va.get(&va) {
+                    bind_proto(fe, tmpl, &mut proto_by_va);
+                }
+            }
+            if !short_type.is_empty() {
+                let suf_ptr = format!(".(*{short_type}).{}", m.name);
+                let suf_val_paren = format!(".({short_type}).{}", m.name);
+                let suf_val = format!(".{short_type}.{}", m.name);
+                for fe in neighborhood.iter().chain(callees.iter()) {
+                    if let Some(pkg_prefix) = fe
+                        .name
+                        .strip_suffix(&suf_ptr)
+                        .or_else(|| fe.name.strip_suffix(&suf_val_paren))
+                        .or_else(|| fe.name.strip_suffix(&suf_val))
+                    {
+                        let pkg_ok = t.pkg_path.is_empty()
+                            || pkg_prefix == t.pkg_path
+                            || pkg_prefix.ends_with(&format!("/{}", t.pkg_path))
+                            || t.pkg_path.ends_with(&format!("/{pkg_prefix}"));
+                        if pkg_ok {
+                            bind_proto(fe, tmpl, &mut proto_by_va);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for it in &rtti.itabs {
+        if let Some(&iface) = iface_by_name.get(it.interface_name.as_str()) {
+            for (mi, &fva) in it.methods.iter().enumerate() {
+                if let (Some(&fe), Some(im)) = (fn_by_va.get(&fva), iface.methods.get(mi)) {
+                    if let Some(tmpl) = im.c_prototype.as_deref() {
+                        bind_proto(fe, tmpl, &mut proto_by_va);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<(u64, String)> = proto_by_va.into_iter().collect();
+    out.sort_unstable_by_key(|(va, _)| *va);
+    out
+}
+
 fn select_relevant_structs(all_types: &[GoTypeInfo], targets: &[FunctionEntry]) -> Vec<GoTypeInfo> {
     if targets.is_empty() {
         return all_types
@@ -417,30 +717,56 @@ fn select_relevant_structs(all_types: &[GoTypeInfo], targets: &[FunctionEntry]) 
         .collect()
 }
 
+struct ScannedCodeRefs {
+    callees: Vec<FunctionEntry>,
+    closure_refs: Vec<FunctionEntry>,
+    got_labels: Vec<(u64, String)>,
+    ref_data_vas: HashSet<u64>,
+    refs: Vec<GhidraRefSpec>,
+}
+
 fn scan_target_code_refs(
     img: &BinaryImage,
     idx: &FunctionIndex,
     targets: &[FunctionEntry],
-) -> (
-    Vec<FunctionEntry>,
-    Vec<FunctionEntry>,
-    Vec<(u64, String)>,
-    HashSet<u64>,
-) {
+) -> ScannedCodeRefs {
     let by_entry: HashMap<u64, &FunctionEntry> =
         idx.functions.iter().map(|f| (f.start_va, f)).collect();
     let target_set: HashSet<u64> = targets.iter().map(|f| f.start_va).collect();
     let mut callees: HashMap<u64, FunctionEntry> = HashMap::new();
-    let mut refs: HashMap<u64, FunctionEntry> = HashMap::new();
+    let mut closure_refs: HashMap<u64, FunctionEntry> = HashMap::new();
     let mut got_labels: HashMap<u64, String> = HashMap::new();
     let mut ref_data_vas: HashSet<u64> = HashSet::new();
+    let mut ghidra_refs: Vec<GhidraRefSpec> = Vec::new();
+    let mut seen_refs: HashSet<(u64, u64, u8)> = HashSet::new();
+
+    let mut push_ref = |from_va: u64, to_va: u64, kind: GhidraRefKind| {
+        if seen_refs.insert((from_va, to_va, kind.dedup_tag())) {
+            ghidra_refs.push(GhidraRefSpec {
+                from_va,
+                to_va,
+                kind,
+            });
+        }
+    };
 
     for fn_entry in targets {
         let Some(code) = img.slice_at_va(fn_entry.start_va, fn_entry.size() as usize) else {
             continue;
         };
         visit_code_refs(img, fn_entry.start_va, code, |cr| match cr.kind {
-            CodeRefKind::DirectCall | CodeRefKind::TailJump => {
+            CodeRefKind::DirectCall => {
+                push_ref(cr.site_va, cr.target_va, GhidraRefKind::Call);
+                if !target_set.contains(&cr.target_va) {
+                    if let Some(&hit) = by_entry.get(&cr.target_va) {
+                        callees.entry(cr.target_va).or_insert_with(|| hit.clone());
+                    }
+                }
+            }
+            CodeRefKind::TailJump => {
+                if cr.target_va < fn_entry.start_va || cr.target_va >= fn_entry.end_va {
+                    push_ref(cr.site_va, cr.target_va, GhidraRefKind::Jump);
+                }
                 if !target_set.contains(&cr.target_va) {
                     if let Some(&hit) = by_entry.get(&cr.target_va) {
                         callees.entry(cr.target_va).or_insert_with(|| hit.clone());
@@ -448,8 +774,10 @@ fn scan_target_code_refs(
                 }
             }
             CodeRefKind::GotCall | CodeRefKind::GotJump => {
+                push_ref(cr.site_va, cr.target_va, GhidraRefKind::IndirectCall);
                 if let Some(got_va) = cr.via_va {
                     ref_data_vas.insert(got_va);
+                    push_ref(cr.site_va, got_va, GhidraRefKind::Data);
                 }
                 if let Some(&hit) = by_entry.get(&cr.target_va) {
                     if let Some(got_va) = cr.via_va {
@@ -464,38 +792,72 @@ fn scan_target_code_refs(
             }
             CodeRefKind::AddrLoad => {
                 ref_data_vas.insert(cr.target_va);
+                if img.va_to_offset(cr.target_va).is_some() {
+                    push_ref(cr.site_va, cr.target_va, GhidraRefKind::Data);
+                }
                 if !target_set.contains(&cr.target_va) {
                     if let Some(&hit) = by_entry.get(&cr.target_va) {
-                        refs.entry(cr.target_va).or_insert_with(|| hit.clone());
+                        closure_refs
+                            .entry(cr.target_va)
+                            .or_insert_with(|| hit.clone());
                     }
                 }
             }
             CodeRefKind::MemLoad => {
                 ref_data_vas.insert(cr.target_va);
+                if img.va_to_offset(cr.target_va).is_some() {
+                    push_ref(cr.site_va, cr.target_va, GhidraRefKind::Data);
+                }
                 if let Some(dest) = cr.deref_va {
                     if let Some(&hit) = by_entry.get(&dest) {
                         got_labels
                             .entry(cr.target_va)
                             .or_insert_with(|| format!("got.{}", sanitize_ident(&hit.name)));
                         if !target_set.contains(&dest) {
-                            refs.entry(dest).or_insert_with(|| hit.clone());
+                            closure_refs.entry(dest).or_insert_with(|| hit.clone());
                         }
                     }
                 }
             }
         });
     }
-    (
-        callees.into_values().collect(),
-        refs.into_values().collect(),
-        got_labels.into_iter().collect(),
+    ScannedCodeRefs {
+        callees: callees.into_values().collect(),
+        closure_refs: closure_refs.into_values().collect(),
+        got_labels: got_labels.into_iter().collect(),
         ref_data_vas,
-    )
+        refs: ghidra_refs,
+    }
+}
+
+fn default_temp_base_dir() -> PathBuf {
+    let var_tmp = Path::new("/var/tmp");
+    if var_tmp.is_dir() {
+        return var_tmp.to_path_buf();
+    }
+    let raw = std::env::temp_dir();
+    let mut sanitized = PathBuf::new();
+    for comp in raw.components() {
+        match comp {
+            Component::Normal(os) => {
+                let s = os.to_string_lossy();
+                if s.starts_with('.') {
+                    sanitized.push(sanitize_non_dot(&s));
+                } else {
+                    sanitized.push(os);
+                }
+            }
+            other => sanitized.push(other.as_os_str()),
+        }
+    }
+    sanitized
 }
 
 fn ensure_headless_script_dir() -> Result<PathBuf> {
     let user = sanitize_non_dot(&std::env::var("USER").unwrap_or_else(|_| "user".into()));
-    let dir = PathBuf::from(format!("/var/tmp/{user}-diego/scripts"));
+    let dir = default_temp_base_dir()
+        .join(format!("{user}-diego"))
+        .join("scripts");
     fs::create_dir_all(&dir)?;
     let java_file = dir.join("DiegoHeadless.java");
     let write_needed = match fs::read_to_string(&java_file) {
@@ -520,21 +882,20 @@ fn locate_ghidra_and_java() -> Result<(String, String)> {
         .unwrap_or_else(|_| format!("{home}/.local/opt/ghidra_12.2_PUBLIC"));
     let java_home = std::env::var("JAVA_HOME")
         .unwrap_or_else(|_| format!("{home}/.local/opt/temurin-jdk-25"));
-    let headless = Path::new(&ghidra_dir).join("support/analyzeHeadless");
-    if !headless.is_file() {
+    let base = Path::new(&ghidra_dir).join("support");
+    let unix_headless = base.join("analyzeHeadless");
+    let win_headless = base.join("analyzeHeadless.bat");
+    let headless = if unix_headless.is_file() {
+        unix_headless
+    } else if win_headless.is_file() {
+        win_headless
+    } else {
         bail!(
-            "analyzeHeadless not found at {}; set GHIDRA_INSTALL_DIR",
-            headless.display()
+            "analyzeHeadless not found at {} (or .bat); set GHIDRA_INSTALL_DIR",
+            unix_headless.display()
         );
-    }
+    };
     Ok((headless.to_string_lossy().into_owned(), java_home))
-}
-
-fn processor_for_arch(arch: Arch) -> &'static str {
-    match arch {
-        Arch::X86_64 => "x86:LE:64:default",
-        Arch::Aarch64 => "AARCH64:LE:64:v8A",
-    }
 }
 
 fn resolve_project_loc(binary_path: &Path, project_arg: Option<&Path>) -> Result<(PathBuf, String)> {
@@ -551,17 +912,20 @@ fn resolve_project_loc(binary_path: &Path, project_arg: Option<&Path>) -> Result
             std::env::current_dir()?.join(p)
         };
         for comp in abs.components() {
-            if let std::path::Component::Normal(os) = comp {
+            if let Component::Normal(os) = comp {
                 if os.to_string_lossy().starts_with('.') {
                     bail!(
-                        "Ghidra forbids leading '.' in project path components ({}); use e.g. /var/tmp/...",
+                        "Ghidra forbids leading '.' in project path components ({}); use a non-dot directory",
                         abs.display()
                     );
                 }
             }
         }
         if abs.extension().and_then(|e| e.to_str()) == Some("gpr") {
-            let parent = abs.parent().unwrap_or_else(|| Path::new("/var/tmp")).to_path_buf();
+            let parent = abs
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(default_temp_base_dir);
             let stem = abs
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -576,7 +940,7 @@ fn resolve_project_loc(binary_path: &Path, project_arg: Option<&Path>) -> Result
     let user = sanitize_non_dot(&std::env::var("USER").unwrap_or_else(|_| "user".into()));
     let root = std::env::var("DIEGO_PROJECT_ROOT")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(format!("/var/tmp/{user}-diego")));
+        .unwrap_or_else(|_| default_temp_base_dir().join(format!("{user}-diego")));
     Ok((root.join("projects").join(format!("{prog_base}-{digest}")), prog_base))
 }
 
@@ -625,7 +989,7 @@ fn create_temp_workdir(prefix: &str) -> Result<PathBuf> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = PathBuf::from(format!("/var/tmp/{prefix}-{pid}-{nanos}"));
+    let dir = default_temp_base_dir().join(format!("{prefix}-{pid}-{nanos}"));
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }

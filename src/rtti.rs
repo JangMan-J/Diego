@@ -598,13 +598,15 @@ fn decode_type_info(
             if let Some(mbytes) = img.slice_at_va(m_ptr, (m_len as usize) * 8) {
                 for mi in 0..(m_len as usize) {
                     let noff = read_le_i32(mbytes, mi * 8);
+                    let ityp_off = read_le_i32(mbytes, mi * 8 + 4);
                     let mname = resolve_name_off(img, types_base, noff)
                         .unwrap_or_else(|| format!("method_{mi}"));
+                    let c_prototype = decode_method_c_prototype(img, types_base, ityp_off);
                     methods.push(GoMethod {
                         name: mname,
                         ifn_va: None,
                         tfn_va: None,
-                        c_prototype: None,
+                        c_prototype,
                     });
                 }
             }
@@ -636,15 +638,17 @@ fn decode_type_info(
                     for mi in 0..mcount {
                         let base = mi * 16;
                         let noff = read_le_i32(mb, base);
+                        let mtyp_off = read_le_i32(mb, base + 4);
                         let ifn = read_le_i32(mb, base + 8);
                         let tfn = read_le_i32(mb, base + 12);
                         let mname = resolve_name_off(img, types_base, noff)
                             .unwrap_or_else(|| format!("method_{mi}"));
+                        let c_prototype = decode_method_c_prototype(img, types_base, mtyp_off);
                         methods.push(GoMethod {
                             name: mname,
                             ifn_va: (ifn > 0).then(|| text_start + ifn as u64),
                             tfn_va: (tfn > 0).then(|| text_start + tfn as u64),
-                            c_prototype: None,
+                            c_prototype,
                         });
                     }
                 }
@@ -662,6 +666,164 @@ fn decode_type_info(
         methods,
         elem_type,
     })
+}
+
+fn decode_method_c_prototype(
+    img: &BinaryImage,
+    types_base: u64,
+    mtyp_off: i32,
+) -> Option<String> {
+    if mtyp_off <= 0 {
+        return None;
+    }
+    let mtyp_va = (types_base as i64).wrapping_add(mtyp_off as i64) as u64;
+    let ft_hdr = img.slice_at_va(mtyp_va, 52)?;
+    let ft_tflag = ft_hdr[20];
+    let ft_kind = ft_hdr[23] & 0x1f;
+    if ft_kind != 19 {
+        return None;
+    }
+    let in_count = read_le_u16(ft_hdr, 48) as usize;
+    let out_raw = read_le_u16(ft_hdr, 50);
+    let out_count = (out_raw & 0x7fff) as usize;
+    if in_count > 64 || out_count > 32 {
+        return None;
+    }
+    let args_va = mtyp_va + 56 + if (ft_tflag & TFLAG_UNCOMMON) != 0 { 16 } else { 0 };
+
+    let mut params: Vec<String> = Vec::with_capacity(1 + in_count * 2);
+    params.push("void *recv".to_string());
+
+    for i in 0..in_count {
+        let ptype_va = img.read_u64_relocated(args_va + (i as u64) * 8)?;
+        let phdr = img.slice_at_va(ptype_va, 48)?;
+        let psize = read_le_u64(phdr, 0);
+        let pkind = phdr[23] & 0x1f;
+        match pkind {
+            1 | 8 => params.push(format!("unsigned char p{i}")),
+            3 => params.push(format!("signed char p{i}")),
+            9 => params.push(format!("unsigned short p{i}")),
+            4 => params.push(format!("short p{i}")),
+            10 => params.push(format!("unsigned int p{i}")),
+            5 => params.push(format!("int p{i}")),
+            13 => params.push(format!("float p{i}")),
+            14 => params.push(format!("double p{i}")),
+            15 => {
+                params.push(format!("float p{i}_re"));
+                params.push(format!("float p{i}_im"));
+            }
+            16 => {
+                params.push(format!("double p{i}_re"));
+                params.push(format!("double p{i}_im"));
+            }
+            2 | 6 => params.push(format!("long long p{i}")),
+            7 | 11 | 12 => params.push(format!("unsigned long long p{i}")),
+            24 => {
+                params.push(format!("char *p{i}_ptr"));
+                params.push(format!("unsigned long long p{i}_len"));
+            }
+            23 => {
+                params.push(format!("void *p{i}_data"));
+                params.push(format!("unsigned long long p{i}_len"));
+                params.push(format!("unsigned long long p{i}_cap"));
+            }
+            20 => {
+                params.push(format!("void *p{i}_tab"));
+                params.push(format!("void *p{i}_data"));
+            }
+            18 | 19 | 21 | 22 | 26 => params.push(format!("void *p{i}")),
+            25 => {
+                if psize > 0 {
+                    let words = psize.div_ceil(8) as usize;
+                    if (1..=3).contains(&words) {
+                        for w in 0..words {
+                            params.push(format!("unsigned long long p{i}_w{w}"));
+                        }
+                    } else {
+                        params.push(format!("void *p{i}"));
+                    }
+                }
+            }
+            _ => {
+                if psize > 0 {
+                    if psize <= 8 {
+                        params.push(format!("unsigned long long p{i}"));
+                    } else {
+                        params.push(format!("void *p{i}"));
+                    }
+                }
+            }
+        }
+    }
+
+    let ret_c: String = if out_count == 0 {
+        "void".to_string()
+    } else if out_count == 1 {
+        let rtype_va = img.read_u64_relocated(args_va + (in_count as u64) * 8)?;
+        let rhdr = img.slice_at_va(rtype_va, 48)?;
+        let rsize = read_le_u64(rhdr, 0);
+        let rkind = rhdr[23] & 0x1f;
+        match rkind {
+            1 | 8 => "unsigned char".to_string(),
+            3 => "signed char".to_string(),
+            9 => "unsigned short".to_string(),
+            4 => "short".to_string(),
+            10 => "unsigned int".to_string(),
+            5 => "int".to_string(),
+            13 => "float".to_string(),
+            14 => "double".to_string(),
+            2 | 6 => "long long".to_string(),
+            7 | 11 | 12 => "unsigned long long".to_string(),
+            24 => "GoString".to_string(),
+            23 => "GoSlice".to_string(),
+            20 => "GoIface".to_string(),
+            18 | 19 | 21 | 22 | 26 => "void *".to_string(),
+            _ => {
+                if rsize == 0 {
+                    "void".to_string()
+                } else {
+                    let words = rsize.div_ceil(8) as usize;
+                    if words == 1 {
+                        "unsigned long long".to_string()
+                    } else if (2..=8).contains(&words) {
+                        format!("GoRet{words}")
+                    } else {
+                        "void *".to_string()
+                    }
+                }
+            }
+        }
+    } else {
+        let mut total_words = 0usize;
+        for oi in 0..out_count {
+            let rtype_va = img.read_u64_relocated(args_va + ((in_count + oi) as u64) * 8)?;
+            let rhdr = img.slice_at_va(rtype_va, 48)?;
+            let rsize = read_le_u64(rhdr, 0);
+            let rkind = rhdr[23] & 0x1f;
+            let words = match rkind {
+                24 | 20 | 16 => 2,
+                23 => 3,
+                25 | 17 => {
+                    if rsize == 0 {
+                        0
+                    } else {
+                        rsize.div_ceil(8) as usize
+                    }
+                }
+                1..=15 | 18 | 19 | 21 | 22 | 26 => 1,
+                _ => usize::from(rsize > 0),
+            };
+            total_words += words;
+        }
+        match total_words {
+            0 => "void".to_string(),
+            1 => "unsigned long long".to_string(),
+            2..=8 => format!("GoRet{total_words}"),
+            _ => "GoRet8".to_string(),
+        }
+    };
+
+    Some(format!("{ret_c} __fn({})", params.join(", ")))
 }
 
 fn decode_itab_info(
@@ -930,15 +1092,8 @@ fn extract_strings_from_code(
     }
 }
 
-fn try_push_string(
-    img: &BinaryImage,
-    va: u64,
-    len: usize,
-    ref_from_va: Option<u64>,
-    seen: &mut HashSet<(u64, usize)>,
-    out: &mut Vec<GoStringLiteral>,
-) -> bool {
-    if img.is_exec_va(va) || seen.contains(&(va, len)) {
+pub(crate) fn is_valid_printable_string_at(img: &BinaryImage, va: u64, len: usize) -> bool {
+    if img.is_exec_va(va) {
         return false;
     }
     let Some(bytes) = img.slice_at_va(va, len) else {
@@ -958,9 +1113,26 @@ fn try_push_string(
             printable += 1;
         }
     }
-    if total == 0 || printable * 100 / total < 95 {
+    total > 0 && printable * 100 / total >= 95
+}
+
+fn try_push_string(
+    img: &BinaryImage,
+    va: u64,
+    len: usize,
+    ref_from_va: Option<u64>,
+    seen: &mut HashSet<(u64, usize)>,
+    out: &mut Vec<GoStringLiteral>,
+) -> bool {
+    if seen.contains(&(va, len)) || !is_valid_printable_string_at(img, va, len) {
         return false;
     }
+    let Some(bytes) = img.slice_at_va(va, len) else {
+        return false;
+    };
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        return false;
+    };
     seen.insert((va, len));
     out.push(GoStringLiteral {
         va,
@@ -974,9 +1146,16 @@ fn try_push_string(
 /// Render selected Go struct definitions into valid C struct declarations for Ghidra's CParser.
 pub fn render_c_structs(types: &[GoTypeInfo]) -> String {
     let mut out = String::from(
-        "typedef struct { void *ptr; unsigned long long len; } GoString;\n\
+        "typedef struct { char *ptr; unsigned long long len; } GoString;\n\
          typedef struct { void *data; unsigned long long len; unsigned long long cap; } GoSlice;\n\
-         typedef struct { void *tab; void *data; } GoIface;\n\n",
+         typedef struct { void *tab; void *data; } GoIface;\n\
+         typedef struct { unsigned long long r0; unsigned long long r1; } GoRet2;\n\
+         typedef struct { unsigned long long r0; unsigned long long r1; unsigned long long r2; } GoRet3;\n\
+         typedef struct { unsigned long long r0; unsigned long long r1; unsigned long long r2; unsigned long long r3; } GoRet4;\n\
+         typedef struct { unsigned long long r0; unsigned long long r1; unsigned long long r2; unsigned long long r3; unsigned long long r4; } GoRet5;\n\
+         typedef struct { unsigned long long r0; unsigned long long r1; unsigned long long r2; unsigned long long r3; unsigned long long r4; unsigned long long r5; } GoRet6;\n\
+         typedef struct { unsigned long long r0; unsigned long long r1; unsigned long long r2; unsigned long long r3; unsigned long long r4; unsigned long long r5; unsigned long long r6; } GoRet7;\n\
+         typedef struct { unsigned long long r0; unsigned long long r1; unsigned long long r2; unsigned long long r3; unsigned long long r4; unsigned long long r5; unsigned long long r6; unsigned long long r7; } GoRet8;\n\n",
     );
     let mut emitted: HashSet<String> = HashSet::new();
     for t in types {
@@ -1037,7 +1216,7 @@ pub fn render_c_structs(types: &[GoTypeInfo]) -> String {
     out
 }
 
-fn c_ident(raw: &str) -> String {
+pub(crate) fn c_ident(raw: &str) -> String {
     let mut s = String::with_capacity(raw.len());
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
@@ -1051,8 +1230,48 @@ fn c_ident(raw: &str) -> String {
     }
     if matches!(
         s.as_str(),
-        "int" | "char" | "void" | "long" | "short" | "float" | "double" | "struct" | "union"
-            | "enum" | "default" | "switch" | "case" | "return" | "register" | "const" | "static"
+        "int"
+            | "char"
+            | "void"
+            | "long"
+            | "short"
+            | "float"
+            | "double"
+            | "signed"
+            | "unsigned"
+            | "struct"
+            | "union"
+            | "enum"
+            | "typedef"
+            | "extern"
+            | "volatile"
+            | "inline"
+            | "restrict"
+            | "auto"
+            | "bool"
+            | "true"
+            | "false"
+            | "sizeof"
+            | "default"
+            | "switch"
+            | "case"
+            | "return"
+            | "register"
+            | "const"
+            | "static"
+            | "goto"
+            | "break"
+            | "continue"
+            | "do"
+            | "while"
+            | "for"
+            | "if"
+            | "else"
+            | "asm"
+            | "__asm"
+            | "__cdecl"
+            | "__stdcall"
+            | "__fastcall"
     ) {
         s.push('_');
     }
@@ -1077,7 +1296,7 @@ fn map_go_field_to_c(go_type: &str, avail: u64) -> (String, u64) {
             if avail >= 8 {
                 ("void *".into(), 8)
             } else {
-                (format!("unsigned char[{avail}]"), avail)
+                ("unsigned char".into(), 1)
             }
         }
         t if t.starts_with("[]") && avail >= 24 => ("GoSlice".into(), 24),
