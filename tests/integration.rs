@@ -14,6 +14,7 @@ struct GoFixtures {
     macho_arm64: PathBuf,
     pe_x64: PathBuf,
     rust_stripped: PathBuf,
+    rust_hermetic_large: PathBuf,
 }
 
 fn fixtures() -> &'static GoFixtures {
@@ -202,6 +203,64 @@ fn main() {
             .expect("invoke rustc");
         assert!(st.success(), "rustc build failed");
 
+        let pad_bin = dir.join("pad34m.bin");
+        fs::write(&pad_bin, vec![0x5au8; 34 * 1024 * 1024]).expect("write 34 MiB pad");
+        let rust_hermetic_src = dir.join("hermetic_rust.rs");
+        let rust_hermetic_large = dir.join("sample_rust_hermetic_large");
+        fs::write(
+            &rust_hermetic_src,
+            r#"
+#[used]
+#[unsafe(link_section = ".rodata")]
+static LARGE_RODATA_PAD: [u8; 34 * 1024 * 1024] = *include_bytes!("pad34m.bin");
+
+#[inline(never)]
+fn late_rodata_worker(x: usize) -> usize {
+    let sentinel = std::hint::black_box(LARGE_RODATA_PAD[x % LARGE_RODATA_PAD.len()]) as usize;
+    if x == 0xfeed_face {
+        panic!("HERMETIC_LARGE_RODATA_MARKER_9001");
+    }
+    x.wrapping_mul(131).wrapping_add(sentinel)
+}
+
+fn main() {
+    let n = std::env::args().len();
+    std::process::exit((late_rodata_worker(n) & 0x7f) as i32);
+}
+"#,
+        )
+        .unwrap();
+
+        let remap_arg = format!("{}={}", dir.display(), "monorepo/service");
+        let st_hermetic = Command::new("rustc")
+            .args([
+                "-C",
+                "opt-level=1",
+                "-C",
+                "codegen-units=1",
+                "-C",
+                "relocation-model=static",
+                "-C",
+                "strip=symbols",
+                "-C",
+                "force-unwind-tables=yes",
+                "--remap-path-prefix",
+                &remap_arg,
+                rust_hermetic_src.to_str().unwrap(),
+                "-o",
+                rust_hermetic_large.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke rustc hermetic");
+        assert!(st_hermetic.success(), "rustc hermetic large build failed");
+
+        let _ = Command::new("objcopy")
+            .args([
+                "--remove-section=.comment",
+                rust_hermetic_large.to_str().unwrap(),
+            ])
+            .status();
+
         GoFixtures {
             _dir: dir,
             elf_v1,
@@ -209,6 +268,7 @@ fn main() {
             macho_arm64,
             pe_x64,
             rust_stripped,
+            rust_hermetic_large,
         }
     })
 }
@@ -377,4 +437,94 @@ fn stripped_rust_ehframe_recovery() {
             .any(|f| f.source.contains("sample_rust.rs")),
         "expected Rust panic Location source attribution on inner_worker FDE"
     );
+}
+
+#[test]
+fn hermetic_rust_toolchain_and_large_rodata_recovery() {
+    let fx = fixtures();
+
+    // 1. Stripped non-PIE Rust binary with >34 MiB .rodata, remapped source paths, and no .comment
+    let img = BinaryImage::open(&fx.rust_hermetic_large, None).unwrap();
+    assert!(
+        img.section(".comment").is_none(),
+        "expected .comment section removed on hermetic Rust fixture"
+    );
+    let idx = FunctionIndex::load(&img, IndexMode::Auto).expect("load hermetic large Rust binary");
+    assert_eq!(idx.kind, IndexKind::EhFrame);
+
+    assert!(
+        idx.functions
+            .iter()
+            .any(|f| f.source.contains("monorepo/service/hermetic_rust.rs")),
+        "expected panic Location recovery past 32 MiB .rodata boundary (file_count={})",
+        idx.file_count
+    );
+    assert!(
+        idx.file_count >= 15,
+        "expected full stdlib + crate .rs file recovery across >34 MiB .rodata, got {}",
+        idx.file_count
+    );
+    assert!(
+        idx.toolchain.languages.iter().any(|l| l == "rust"),
+        "expected 'rust' in toolchain.languages on stripped hermetic binary, got {:?}",
+        idx.toolchain
+    );
+    assert!(
+        idx.toolchain.compilers.iter().any(|c| c.starts_with("rustc")),
+        "expected 'rustc' in toolchain.compilers on stripped hermetic binary, got {:?}",
+        idx.toolchain
+    );
+    assert!(
+        idx.toolchain.linker.is_some(),
+        "expected static ELF64 ET_EXEC linker signature on non-PIE binary, got {:?}",
+        idx.toolchain
+    );
+    for unexpected in ["go", "c++"] {
+        assert!(
+            !idx.toolchain.languages.iter().any(|l| l == unexpected),
+            "unexpected language {unexpected:?} on pure Rust fixture: {:?}",
+            idx.toolchain
+        );
+    }
+
+    // 2. Self-binary check (unstripped `.symtab` with legacy `_ZN` Rust symbols):
+    // neither legacy `_ZN` Rust mangling nor the XOR-encoded signature table may false-match C++/runtimes
+    let self_exe = std::env::current_exe().expect("current_exe");
+    let self_img = BinaryImage::open(&self_exe, None).expect("open test binary");
+    assert!(
+        !self_img.symbols.is_empty(),
+        "expected unstripped test binary symbols to exercise legacy _ZN Rust symbol check"
+    );
+    let self_tc = diego::detect_toolchain(&self_img, None);
+    assert_eq!(
+        self_tc.languages,
+        vec!["rust".to_string()],
+        "expected pure ['rust'] on unstripped Rust test binary, got {:?}",
+        self_tc
+    );
+    for false_runtime in ["v8", "mimalloc", "jemalloc", "tcmalloc", "libc++", "libstdc++", "cgo"] {
+        assert!(
+            !self_tc.runtimes.iter().any(|r| r == false_runtime),
+            "self-signature leak for {false_runtime:?} in {:?}",
+            self_tc
+        );
+    }
+
+    // 3. Go toolchain detection across ELF64, Mach-O 64, and PE64
+    for path in [&fx.elf_v1, &fx.macho_arm64, &fx.pe_x64] {
+        let img = BinaryImage::open(path, None).unwrap();
+        let idx = FunctionIndex::load(&img, IndexMode::Auto).unwrap();
+        assert!(
+            idx.toolchain.languages.iter().any(|l| l == "go"),
+            "expected 'go' in toolchain.languages for {:?}, got {:?}",
+            path,
+            idx.toolchain
+        );
+        assert!(
+            idx.toolchain.compilers.iter().any(|c| c.starts_with("go1.")),
+            "expected go compiler version in toolchain.compilers for {:?}, got {:?}",
+            path,
+            idx.toolchain
+        );
+    }
 }

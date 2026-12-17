@@ -1,7 +1,8 @@
 use crate::image::{BinaryImage, read_cstr, read_le_i32, read_le_i64, read_le_u16, read_le_u32, read_le_u64};
 use crate::{Arch, FunctionEntry, FunctionIndex, IndexKind};
 use anyhow::{Result, bail};
-use std::collections::HashMap;
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
 
 pub fn load_ehframe_index(img: &BinaryImage) -> Result<FunctionIndex> {
     let eh_sec = img
@@ -99,55 +100,51 @@ pub fn load_ehframe_index(img: &BinaryImage) -> Result<FunctionIndex> {
     }
 
     // Build Rust panic Location map: Location VA -> "path/to/file.rs:line"
-    let rust_locations = scan_rust_panic_locations(img);
+    let (rust_locations, recovered_files) = scan_rust_panic_locations(img);
 
-    let mut text_start = u64::MAX;
-    let mut text_end = 0u64;
-    let mut files_seen = std::collections::HashSet::new();
-    let mut functions = Vec::with_capacity(dedup.len());
+    let text_start = dedup.first().map(|&(s, _)| s).unwrap_or(0);
+    let text_end = dedup.iter().map(|&(_, e)| e).max().unwrap_or(0);
 
-    for (start_va, end_va) in dedup {
-        text_start = text_start.min(start_va);
-        text_end = text_end.max(end_va);
+    let functions: Vec<FunctionEntry> = dedup
+        .into_par_iter()
+        .map(|(start_va, end_va)| {
+            let source = if !rust_locations.is_empty() {
+                find_referenced_rust_location(img, start_va, end_va, &rust_locations)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
 
-        let mut source = String::new();
-        if !rust_locations.is_empty() {
-            if let Some(loc) = find_referenced_rust_location(img, start_va, end_va, &rust_locations)
-            {
-                if let Some((f, _)) = loc.split_once(':') {
-                    files_seen.insert(f.to_string());
-                }
-                source = loc;
+            let name = if let Some(sym) = img.symbols.get(&start_va) {
+                sym.clone()
+            } else if !source.is_empty() {
+                let stem = source
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("fn")
+                    .trim_end_matches(".rs");
+                let clean: String = stem
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect();
+                format!("fn_0x{start_va:x}__{clean}")
+            } else {
+                format!("fn_0x{start_va:x}")
+            };
+
+            FunctionEntry {
+                start_va,
+                end_va,
+                name,
+                source,
             }
-        }
+        })
+        .collect();
 
-        let name = if let Some(sym) = img.symbols.get(&start_va) {
-            sym.clone()
-        } else if !source.is_empty() {
-            let stem = source
-                .split(':')
-                .next()
-                .unwrap_or("")
-                .rsplit('/')
-                .next()
-                .unwrap_or("fn")
-                .trim_end_matches(".rs");
-            let clean: String = stem
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                .collect();
-            format!("fn_0x{start_va:x}__{clean}")
-        } else {
-            format!("fn_0x{start_va:x}")
-        };
-
-        functions.push(FunctionEntry {
-            start_va,
-            end_va,
-            name,
-            source,
-        });
-    }
+    let file_count = recovered_files.len();
 
     Ok(FunctionIndex {
         binary_path: img.path.clone(),
@@ -160,9 +157,11 @@ pub fn load_ehframe_index(img: &BinaryImage) -> Result<FunctionIndex> {
         pcheader_va: None,
         pcheader_magic: None,
         moduledata_va: None,
-        text_start: if text_start == u64::MAX { 0 } else { text_start },
+        text_start,
         text_end,
-        file_count: files_seen.len(),
+        file_count,
+        toolchain: crate::ToolchainInfo::default(),
+        recovered_files,
         functions,
     })
 }
@@ -335,43 +334,121 @@ fn decode_sleb128(buf: &[u8], mut pos: usize, end: usize) -> Option<(i64, usize)
     Some((res, pos))
 }
 
-/// Scan read-only / relro sections for Rust `core::panic::Location` descriptors:
-/// `{ file_ptr: u64, file_len: u64, line: u32, col: u32 }` (24 bytes, 8-byte aligned).
-fn scan_rust_panic_locations(img: &BinaryImage) -> HashMap<u64, String> {
-    let mut locs = HashMap::new();
-    for seg in &img.segments {
-        if seg.executable {
+/// Scan mapped read-only and relro data sections in parallel for Rust `core::panic::Location`
+/// descriptors: `{ file_ptr: u64, file_len: u64, line: u32, col: u32 }` (24 bytes, 8-byte aligned).
+pub(crate) fn scan_rust_panic_locations(img: &BinaryImage) -> (HashMap<u64, String>, Vec<String>) {
+    let mut ranges: Vec<(u64, &[u8])> = Vec::new();
+    if !img.sections.is_empty() {
+        for sec in &img.sections {
+            if sec.executable || sec.vaddr == 0 || sec.size < 24 {
+                continue;
+            }
+            if matches!(
+                sec.name.as_str(),
+                ".eh_frame"
+                    | "__eh_frame"
+                    | ".eh_frame_hdr"
+                    | ".gcc_except_table"
+                    | "__gcc_except_tab"
+                    | ".rela.dyn"
+                    | ".rela.plt"
+                    | ".dynsym"
+                    | ".dynstr"
+                    | ".symtab"
+                    | ".strtab"
+            ) {
+                continue;
+            }
+            if let Some(bytes) = img.slice_at_va(sec.vaddr, sec.size) {
+                ranges.push((sec.vaddr, bytes));
+            }
+        }
+    }
+    if ranges.is_empty() {
+        let has_non_exec = img.segments.iter().any(|s| !s.executable && s.filesz >= 24);
+        for seg in &img.segments {
+            if has_non_exec && seg.executable {
+                continue;
+            }
+            if seg.filesz >= 24 {
+                if let Some(bytes) = img.slice_at_va(seg.vaddr, seg.filesz) {
+                    ranges.push((seg.vaddr, bytes));
+                }
+            }
+        }
+    }
+
+    const BLOCK: usize = 256 * 1024;
+    let mut blocks: Vec<(u64, &[u8], usize, usize)> = Vec::new();
+    for (base_va, bytes) in ranges {
+        let align_pad = (8 - ((base_va as usize) & 7)) & 7;
+        if align_pad + 24 > bytes.len() {
             continue;
         }
-        // Bound scan per segment to keep startup sub-50ms even on 500 MB binaries
-        let scan_len = seg.filesz.min(32 * 1024 * 1024);
-        let Some(bytes) = img.slice_at_va(seg.vaddr, scan_len) else {
-            continue;
-        };
-        let mut off = 0usize;
-        while off + 24 <= bytes.len() {
-            let flen = read_le_u64(bytes, off + 8);
-            if (4..=320).contains(&flen) {
-                let line = read_le_u32(bytes, off + 16);
-                let col = read_le_u32(bytes, off + 20);
-                if (1..=200_000).contains(&line) && (1..=5_000).contains(&col) {
-                    let loc_va = seg.vaddr + off as u64;
+        let max_start = bytes.len() - 24;
+        let mut start = align_pad;
+        while start <= max_start {
+            let end = (start + BLOCK).min(max_start + 1);
+            blocks.push((base_va, bytes, start, end));
+            start += BLOCK;
+        }
+    }
+
+    let found: Vec<(Option<(u64, u32)>, String)> = blocks
+        .into_par_iter()
+        .flat_map_iter(|(base_va, bytes, start, end)| {
+            let mut local = Vec::new();
+            let mut off = start;
+            while off < end {
+                let flen = read_le_u64(bytes, off + 8);
+                if (4..=512).contains(&flen) {
+                    let loc_va = base_va + off as u64;
                     if let Some(fptr) = img.read_u64_relocated(loc_va) {
                         if let Some(fbytes) = img.slice_at_va(fptr, flen as usize) {
-                            if fbytes.ends_with(b".rs")
-                                && fbytes.iter().all(|&c| (0x20..=0x7e).contains(&c))
-                            {
-                                let path_str = String::from_utf8_lossy(fbytes);
-                                locs.insert(loc_va, format!("{path_str}:{line}"));
+                            if is_rust_source_path(fbytes) {
+                                if let Ok(s) = std::str::from_utf8(fbytes) {
+                                    let line = read_le_u32(bytes, off + 16);
+                                    let col = read_le_u32(bytes, off + 20);
+                                    let panic_loc = if (1..=500_000).contains(&line)
+                                        && (1..=10_000).contains(&col)
+                                    {
+                                        Some((loc_va, line))
+                                    } else {
+                                        None
+                                    };
+                                    local.push((panic_loc, s.to_string()));
+                                }
                             }
                         }
                     }
                 }
+                off += 8;
             }
-            off += 8;
+            local
+        })
+        .collect();
+
+    let mut locs = HashMap::with_capacity(found.len());
+    let mut unique_files = HashSet::new();
+    for (panic_loc, path_str) in found {
+        unique_files.insert(path_str.clone());
+        if let Some((loc_va, line)) = panic_loc {
+            locs.insert(loc_va, format!("{path_str}:{line}"));
         }
     }
-    locs
+    let mut files: Vec<String> = unique_files.into_iter().collect();
+    files.sort_unstable();
+    (locs, files)
+}
+
+#[inline]
+fn is_rust_source_path(fbytes: &[u8]) -> bool {
+    if !fbytes.ends_with(b".rs") || fbytes.starts_with(b"//") || fbytes.starts_with(b"http") {
+        return false;
+    }
+    fbytes.iter().all(|&c| {
+        c.is_ascii_alphanumeric() || matches!(c, b'/' | b'\\' | b'.' | b'_' | b'-' | b'@' | b':')
+    })
 }
 
 fn find_referenced_rust_location(
@@ -383,11 +460,32 @@ fn find_referenced_rust_location(
     let len = (end_va.saturating_sub(start_va) as usize).min(65536);
     let code = img.slice_at_va(start_va, len)?;
     if img.arch == Arch::X86_64 {
-        for i in 0..code.len().saturating_sub(6) {
+        for i in 0..code.len().saturating_sub(4) {
             let b0 = code[i];
-            if (b0 == 0x48 || b0 == 0x4c) && code[i + 1] == 0x8d && (code[i + 2] & 0xc7) == 0x05 {
+            if i + 7 <= code.len()
+                && (b0 == 0x48 || b0 == 0x4c)
+                && code[i + 1] == 0x8d
+                && (code[i + 2] & 0xc7) == 0x05
+            {
                 let disp = read_le_i32(code, i + 3) as i64;
                 let target = (start_va + i as u64 + 7).wrapping_add(disp as u64);
+                if let Some(loc) = locs.get(&target) {
+                    return Some(loc.clone());
+                }
+            } else if !img.is_pie && (0xb8..=0xbf).contains(&b0) && i + 5 <= code.len() {
+                // `mov eXX, imm32` (and `41 b8..bf` for `mov r8d..r15d, imm32`) in static ET_EXEC code
+                let target = read_le_u32(code, i + 1) as u64;
+                if let Some(loc) = locs.get(&target) {
+                    return Some(loc.clone());
+                }
+            } else if !img.is_pie
+                && (b0 == 0x48 || b0 == 0x49)
+                && i + 7 <= code.len()
+                && code[i + 1] == 0xc7
+                && (0xc0..=0xc7).contains(&code[i + 2])
+            {
+                // `mov r64, imm32`
+                let target = read_le_i32(code, i + 3) as i64 as u64;
                 if let Some(loc) = locs.get(&target) {
                     return Some(loc.clone());
                 }

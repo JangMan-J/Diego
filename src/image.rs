@@ -90,6 +90,19 @@ impl BinaryImage {
             .map(|&idx| &self.sections[idx])
     }
 
+    pub fn section_bytes<'a>(&'a self, sec: &SectionInfo) -> Option<&'a [u8]> {
+        if sec.size == 0 {
+            return None;
+        }
+        let d = self.data();
+        let end = sec.offset.checked_add(sec.size)?;
+        if end <= d.len() {
+            Some(&d[sec.offset..end])
+        } else {
+            None
+        }
+    }
+
     pub fn va_to_offset(&self, va: u64) -> Option<usize> {
         for seg in &self.segments {
             if va >= seg.vaddr && va < seg.vaddr + (seg.filesz as u64) {
@@ -356,7 +369,7 @@ impl BinaryImage {
                     name,
                     vaddr: sh_addr,
                     offset: sh_offset,
-                    size: sh_size,
+                    size: if sh_type == 8 { 0 } else { sh_size },
                     writable: (sh_flags & 1) != 0,
                     executable: (sh_flags & 4) != 0,
                 });

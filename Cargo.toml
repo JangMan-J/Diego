@@ -1,6 +1,6 @@
 [package]
 name = "diego"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Multi-format Go pclntab/RTTI & ELF .eh_frame indexer, static call-graph/diff engine, and headless Ghidra decompiler"
 repository = "https://github.com/JangMan-J/GoneIn60ms"

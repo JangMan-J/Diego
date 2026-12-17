@@ -14,8 +14,8 @@ Built for unencrypted 64-bit `x86_64` and `arm64` binaries that still carry Go r
 
 ## What it does
 
-- **Instant function and source lookup.** Lists function names, code ranges, byte sizes, and original `file:line` origins across 300+ MB stripped Go binaries (including Go 1.27 and 1.28 builds that stock Ghidra 12.2 cannot bootstrap) via `info` and `search`.
-- **Stripped Rust and C++ fallback.** Falls back automatically under `--mode auto` to `.eh_frame` unwind records when Go metadata is absent, recovering procedure boundaries and attributing stripped Rust routines to `.rs:line` panic locations.
+- **Instant function and toolchain lookup.** Lists detected source languages (`go`, `rust`, `c++`, `c`), compiler and linker signatures, linked runtimes or allocators, function ranges, and `file:line` origins across stripped binaries via `info` and `search`.
+- **Stripped Rust and C++ fallback.** Falls back automatically under `--mode auto` to `.eh_frame` unwind records when Go metadata is absent, recovering procedure boundaries and attributing stripped PIE or static `ET_EXEC` Rust routines to `.rs:line` panic locations across full read-only data sections.
 - **Whole-binary call navigation.** Traces incoming callers (`callers`) and outgoing callees or closures (`callees`) across hundreds of thousands of functions in under a second without starting a JVM.
 - **Type and string recovery.** Extracts Go struct definitions with field offsets and tags (`types -k struct`), interface dispatch bindings (`types --itabs`), and non-NUL-terminated UTF-8 string constants (`strings -f <fn>`).
 - **Noise-free release diffing.** Compares two builds with `diff <old> <new>` while ignoring shifted memory addresses and alignment padding, isolating functions whose logic, callees, or constants actually changed.
@@ -39,17 +39,17 @@ diego decompile ~/go/bin/app 'example.com/app/internal/config.Load'
 
 ```text
 0xe1d9a40	0xe1d9d40	   768	example.com/app/internal/config.Load	internal/config/config.go:173
-# callgraph built in 284.7 ms (1282165 total edges) — 1 matches:
+# callgraph built in 240.0 ms (950000 total edges) — 1 matches:
   ["direct_call"] example.com/app/internal/server.(*Server).loadConfig (0xe620b40) -> example.com/app/internal/config.Load @ 0xe620d20
 ```
 
-The first `decompile` call creates a reusable `-noanalysis` Ghidra project under `/var/tmp/$USER-diego/projects/` in ~20 seconds on a 372 MB binary; subsequent decompilations against the same binary finish in ~5–7 seconds.
+The first `decompile` call creates a reusable `-noanalysis` Ghidra project under `/var/tmp/$USER-diego/projects/` in ~15–20 seconds on a 350+ MB binary; subsequent decompilations against the same binary finish in ~5–7 seconds.
 
 ## Commands
 
 | Command | Practical use |
 | --- | --- |
-| `diego info <bin>` | Confirm container format, architecture, Go compiler version, code span, and total function count. |
+| `diego info <bin>` | Report container format, source languages, compiler/linker signatures, linked runtimes, code span, and function count. |
 | `diego search <bin> [pattern]` | Locate functions by regex, literal substring (`-F`), or original source file path (`-s`). |
 | `diego callers <bin> <fn>` | See which routines call `<fn>` directly, or walk upstream call chains with `-d <depth>`. |
 | `diego callees <bin> <fn>` | Inspect routines and closures invoked by `<fn>` before deciding which helpers to decompile next. |
@@ -78,7 +78,7 @@ REA_GHIDRA_PROJECT_PATH=/var/tmp/$USER-diego/projects/app-810cd92324540c22/app.g
 
 Standard disassemblers stall on large Go and Rust executables for two reasons: Go binaries linked with newer toolchains or custom linker scripts often fail Ghidra's built-in Go bootstrap (for example when `.gopclntab` is folded into `.lrodata`, `runtime.firstmoduledata` fields are populated via `.rela.dyn` `R_*_RELATIVE` relocations, or `.go.buildinfo` declares a Go version newer than Ghidra's bundled JSON snapshots), and falling back to generic recursive disassembly forces a single-threaded crawl across tens or hundreds of megabytes of `.text`.
 
-`diego` sidesteps that crawl by reading the binary's own function-boundary tables directly from a read-only `mmap` (`src/image.rs`). On Go binaries (`src/pclntab.rs`), it resolves `moduledata` and `textsectmap` through relocated pointers, verifies `maxpc - minpc` against `ftab`, and decodes function spans and `file:line` records in parallel via `rayon`. For RTTI (`src/rtti.rs`), it detects both Go 1.18–1.26 `typelinks`/`itablinks` slices and Go 1.27+ contiguous `typedesclen`/`itaboffset` type streams, following pointer fields transitively so structs referenced only by pointer remain visible, and pairs PC-relative address loads with consecutive Go `abi-internal` length registers to recover inline strings that have no NUL terminator. On non-Go ELF binaries (`src/ehframe.rs`), it decodes DWARF `.eh_frame` CIE/FDE ranges and cross-references `core::panic::Location` descriptors in read-only data.
+`diego` sidesteps that crawl by reading the binary's own function-boundary tables directly from a read-only `mmap` (`src/image.rs`). On Go binaries (`src/pclntab.rs`), it resolves `moduledata` and `textsectmap` through relocated pointers, verifies `maxpc - minpc` against `ftab`, and decodes function spans and `file:line` records in parallel via `rayon` (including Go 1.27 and 1.28 builds). For RTTI (`src/rtti.rs`), it detects both Go 1.18–1.26 `typelinks`/`itablinks` slices and Go 1.27+ contiguous `typedesclen`/`itaboffset` type streams, following pointer fields transitively so structs referenced only by pointer remain visible, and pairs PC-relative address loads with consecutive Go `abi-internal` length registers to recover inline strings that have no NUL terminator. On non-Go binaries (`src/ehframe.rs`), it decodes DWARF `.eh_frame` CIE/FDE ranges and scans non-executable data sections in parallel for 24-byte Rust `core::panic::Location` descriptors, matching both RIP-relative `LEA` references in PIE binaries and 32-bit immediate pointer loads in static `ET_EXEC` binaries. Language, compiler, linker, and runtime identification (`src/toolchain.rs`) combines section and loader markers (`.go.buildinfo`, `.comment`, `.interp`, `.debug_gdb_scripts` pretty-printer entries, `.dep-v0`, `__lcxx_override`, and static `ET_EXEC` base addresses such as `0x200000` for `lld`/`mold` versus `0x400000` for GNU `bfd`/`gold`) with an XOR-encoded parallel signature pass for C++ standard libraries (`libc++`, `libstdc++`), allocators (`mimalloc`, `jemalloc`, `tcmalloc`), `cgo`, and C libraries (`musl`, `glibc`) even when `.comment` and standard `/rustc/` paths have been stripped or remapped.
 
 When `decompile` or `seed-gpr` runs (`src/ghidra.rs`), `diego` writes its embedded `DiegoHeadless.java` script and invokes Ghidra's `analyzeHeadless` with `-noanalysis` (and `-cspec golang` on Go targets), coordinating heap and CPU reservations through `rea-run` when available on `PATH`. Inside Ghidra, `DisassembleCommand` runs with `enableCodeAnalysis(false)` and an `AddressSet` restricted to the requested `[start_va, end_va - 1]` spans, creates lightweight 1-byte `abi-internal` stubs for direct callees, imports C structs via `CParser`, defines fixed-length `StringDataType` data at string addresses, labels referenced `go.type.*` and `go.itab.*` symbols, and fans decompilation out across `ParallelDecompiler` workers. Cached projects live under `/var/tmp/$USER-diego/projects/` (avoiding dot-prefixed directory names rejected by `GhidraURL`). Because undisassembled functions outside your selected slices are not decoded in the `.gpr` database, use `diego callers` rather than Ghidra xrefs when you need whole-binary incoming caller coverage.
 

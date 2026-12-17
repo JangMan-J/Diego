@@ -135,6 +135,8 @@ pub fn load_go_pclntab(img: &BinaryImage) -> Result<FunctionIndex> {
         text_start,
         text_end,
         file_count: nfiles,
+        toolchain: crate::ToolchainInfo::default(),
+        recovered_files: Vec::new(),
         functions,
     })
 }
@@ -283,21 +285,29 @@ fn locate_pcheader(img: &BinaryImage) -> Result<(u64, usize, Option<u64>)> {
         }
     }
 
-    for magic_bytes in [
-        [0xf1u8, 0xff, 0xff, 0xff, 0x00, 0x00],
-        [0xf0u8, 0xff, 0xff, 0xff, 0x00, 0x00],
-    ] {
-        for seg in &img.segments {
-            let slice = &d[seg.offset..seg.offset + seg.filesz];
-            let mut pos = 0usize;
-            while let Some(rel) = find_subslice(&slice[pos..], &magic_bytes) {
-                let hit = pos + rel;
-                let file_off = seg.offset + hit;
-                if hit % 4 == 0 && is_valid_pcheader(d, file_off) {
-                    return Ok((seg.vaddr + hit as u64, file_off, mod_va));
+    const CHUNK: usize = 1024 * 1024;
+    for seg in &img.segments {
+        let slice = &d[seg.offset..seg.offset + seg.filesz];
+        let hit = slice
+            .par_chunks(CHUNK)
+            .enumerate()
+            .find_map_first(|(ci, chunk)| {
+                let base_hit = ci * CHUNK;
+                let mut off = 0usize;
+                while off + 4 <= chunk.len() {
+                    let m = read_le_u32(chunk, off);
+                    if m == GO_120_MAGIC || m == GO_118_MAGIC {
+                        let file_off = seg.offset + base_hit + off;
+                        if is_valid_pcheader(d, file_off) {
+                            return Some((seg.vaddr + (base_hit + off) as u64, file_off));
+                        }
+                    }
+                    off += 4;
                 }
-                pos = hit + 1;
-            }
+                None
+            });
+        if let Some((va, file_off)) = hit {
+            return Ok((va, file_off, mod_va));
         }
     }
 

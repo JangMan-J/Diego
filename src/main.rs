@@ -15,12 +15,12 @@ use std::time::Instant;
 const AFTER_HELP: &str = "\
 Examples:
   diego info ./app
-  diego search ./app 'mcp.*FromConfig'
-  diego callers ./app 'mcp.FromConfig'
-  diego types ./app 'ServerSpec$' -k struct
-  diego strings ./app -f 'mcp.entryForceAllToolsEager'
+  diego search ./app 'config.*Load'
+  diego callers ./app 'internal/config.Load'
+  diego types ./app 'EndpointConfig$' -k struct
+  diego strings ./app -f 'internal/config.Validate'
   diego diff ./app-v1 ./app-v2 --decompile-modified
-  diego decompile ./app 'mcp.FromConfig'";
+  diego decompile ./app 'internal/config.Load'";
 
 #[derive(Parser)]
 #[command(
@@ -36,7 +36,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Summarize binary format, compiler version, code bounds, and recovered function count
+    /// Summarize binary format, languages, toolchain, runtimes, code bounds, and function count
     Info {
         /// Path to target ELF64, Mach-O 64, or PE64 binary
         #[arg(value_name = "BINARY")]
@@ -332,6 +332,10 @@ fn main() -> Result<()> {
                 "format": idx.format,
                 "arch": idx.arch,
                 "index_kind": idx.kind,
+                "languages": idx.toolchain.languages,
+                "compilers": idx.toolchain.compilers,
+                "linker": idx.toolchain.linker,
+                "runtimes": idx.toolchain.runtimes,
                 "pie": idx.is_pie,
                 "min_load_vaddr": format!("0x{:x}", idx.min_load_vaddr),
                 "go_version": idx.go_version,

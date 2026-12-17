@@ -5,10 +5,12 @@ pub mod ghidra;
 pub mod image;
 pub mod pclntab;
 pub mod rtti;
+pub mod toolchain;
 
 pub use diff::diff_binaries;
 pub use image::{BinaryImage, MappedSegment, SectionInfo};
 pub use rtti::{extract_rtti, extract_strings, render_c_structs};
+pub use toolchain::{ToolchainInfo, detect_toolchain};
 
 use anyhow::Result;
 use clap::ValueEnum;
@@ -79,21 +81,26 @@ pub struct FunctionIndex {
     pub text_start: u64,
     pub text_end: u64,
     pub file_count: usize,
+    pub toolchain: ToolchainInfo,
+    #[serde(skip)]
+    pub(crate) recovered_files: Vec<String>,
     pub functions: Vec<FunctionEntry>,
 }
 
 impl FunctionIndex {
     pub fn load(img: &BinaryImage, mode: IndexMode) -> Result<Self> {
-        match mode {
-            IndexMode::Go => pclntab::load_go_pclntab(img),
-            IndexMode::EhFrame => ehframe::load_ehframe_index(img),
+        let mut idx = match mode {
+            IndexMode::Go => pclntab::load_go_pclntab(img)?,
+            IndexMode::EhFrame => ehframe::load_ehframe_index(img)?,
             IndexMode::Auto => match pclntab::load_go_pclntab(img) {
-                Ok(idx) => Ok(idx),
+                Ok(idx) => idx,
                 Err(go_err) => ehframe::load_ehframe_index(img).map_err(|eh_err| {
                     anyhow::anyhow!("auto index failed: Go pclntab ({go_err}); .eh_frame ({eh_err})")
-                }),
+                })?,
             },
-        }
+        };
+        idx.toolchain = toolchain::detect_toolchain(img, Some(&idx));
+        Ok(idx)
     }
 
     pub fn select(
