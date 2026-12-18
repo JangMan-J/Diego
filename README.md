@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src=".github/assets/diego-hex-pincer.png" width="85%" alt="Diego: Find, trace, diff, and decompile individual functions in stripped native binaries in seconds">
+
 # Diego
 
 **`diego` — find, trace, diff, and decompile individual functions in stripped native binaries in seconds.**
