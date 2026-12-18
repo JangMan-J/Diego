@@ -1,9 +1,9 @@
 [package]
 name = "diego-cli"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 description = "Fast static recovery, call-graph/xref/vtable analysis, release diffing, and targeted headless Ghidra decompilation for stripped Go, Rust, and C++ binaries"
-repository = "https://github.com/JangMan-J/Diego"
+repository = "https://github.com/JangMan-J/diego"
 readme = "README.md"
 license = "MIT"
 keywords = ["reverse-engineering", "ghidra", "golang", "disassembler", "elf"]
